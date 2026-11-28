@@ -1,8 +1,22 @@
 {
-  "version": 1,
+  "version": 2,
   "profile": "action_kinoquiz_krg",
-  "last_sync_utc": "2026-11-17T19:31:00.041221+00:00",
+  "last_sync_utc": "2026-11-28T15:30:00+00:00",
   "processed_posts": {
+    "DgQfM32nCvc": {
+      "type": "ANNOUNCEMENT",
+      "date_utc": "2026-11-27T12:00:00+00:00",
+      "title": "Вселенная Гарри Поттера",
+      "date_str": "01 декабря",
+      "image_path": "assets/images/poster-20261127-DgQfM32nCvc.jpg"
+    },
+    "Df7Ri0xqwE1": {
+      "type": "ANNOUNCEMENT",
+      "date_utc": "2026-11-20T12:00:00+00:00",
+      "title": "Культовые Аниме",
+      "date_str": "24 ноября",
+      "image_path": "assets/images/poster-anime-naruto.jpg"
+    },
     "DfYHw8gsIDY": {
       "type": "ANNOUNCEMENT",
       "date_utc": "2026-11-05T22:38:22",
