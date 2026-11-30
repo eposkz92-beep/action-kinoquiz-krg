@@ -1,8 +1,13 @@
 {
   "version": 2,
   "profile": "action_kinoquiz_krg",
-  "last_sync_utc": "2026-11-28T15:30:00+00:00",
+  "last_sync_utc": "2026-11-30T15:52:00+00:00",
   "processed_posts": {
+    "DgXfG0LR4gs": {
+      "type": "SCHEDULE_SUMMARY",
+      "date_utc": "2026-11-30T12:00:00+00:00",
+      "games_count": 5
+    },
     "DgQfM32nCvc": {
       "type": "ANNOUNCEMENT",
       "date_utc": "2026-11-27T12:00:00+00:00",

@@ -252,6 +252,8 @@ def infer_title_tag_category(text: str, fallback_title: str = "Новый вып
         return ("Сага «Сумерки»", "Тематический спецвыпуск", "franchise")
     if "новогод" in t_lower or "новый год" in t_lower:
         return ("Новогодний Киноквиз", "Праздничный спецвыпуск", "special")
+    if "superaction" in t_lower or "обо вс" in t_lower:
+        return ("Superaction: Обо всём", "Спецформат · Все темы сразу", "special")
     ep_match = re.search(r"(?:s0?(\d)\s*e0?(\d+))", t_lower)
     if ep_match:
         s_num, e_num = int(ep_match.group(1)), int(ep_match.group(2))
@@ -347,11 +349,11 @@ def parse_schedule_summary_item(item: Dict[str, Any], site_dir: str, user_agent:
     post_date: datetime = item["date_utc"]
     lines = [line.strip() for line in caption.split("\n") if line.strip()]
 
-    image_rel_path = f"assets/images/poster-{post_date.strftime('%Y%m%d')}-{code}.jpg"
-    image_abs_path = os.path.join(site_dir, image_rel_path)
-    if not download_media(item.get("display_uri", ""), image_abs_path, user_agent):
-        if not os.path.exists(image_abs_path):
-            image_rel_path = "assets/images/logo-hd.png?v=2"
+    # Download the monthly summary poster for archive, but use crisp ACTION emblem on individual summary cards
+    # until each game's dedicated poster announcement is published.
+    summary_img_abs = os.path.join(site_dir, f"assets/images/poster-{post_date.strftime('%Y%m%d')}-{code}.jpg")
+    download_media(item.get("display_uri", ""), summary_img_abs, user_agent)
+    image_rel_path = "assets/images/logo-hd.png?v=2"
 
     games: List[Dict[str, Any]] = []
     date_line_re = re.compile(
