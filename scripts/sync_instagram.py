@@ -239,6 +239,20 @@ def classify_post(caption: str) -> str:
     return "OTHER"
 
 
+def pick_clean_art_for_game(text: str) -> str:
+    """Returns a cohesive text-free cinema artwork path matching the game theme."""
+    t = (text or "").lower()
+    if "гарри поттер" in t or "хогвартс" in t or "гп" in t:
+        return "assets/images/art-dec01-magic.jpg"
+    if "superaction" in t or "обо вс" in t:
+        return "assets/images/art-dec15-superaction.jpg"
+    if "новогод" in t or "новый год" in t:
+        return "assets/images/art-dec29-newyear.jpg"
+    if "эпизод 07" in t or "e07" in t or "седьм" in t:
+        return "assets/images/art-dec22-s02e07.jpg"
+    return "assets/images/art-dec08-s02e06.jpg"
+
+
 def infer_title_tag_category(text: str, fallback_title: str = "Новый выпуск Сезона 02") -> Tuple[str, str, str]:
     """Determines clean display title, season tag, and filter category from Russian caption text."""
     t_lower = (text or "").lower()
@@ -316,11 +330,10 @@ def parse_announcement_item(item: Dict[str, Any], site_dir: str, user_agent: str
         picked = desc_candidates[1] if len(desc_candidates) > 1 and len(desc_candidates[0]) < 80 else desc_candidates[0]
         desc = re.sub(r"\s+", " ", picked).strip()
 
-    image_rel_path = f"assets/images/poster-{post_date.strftime('%Y%m%d')}-{code}.jpg"
-    image_abs_path = os.path.join(site_dir, image_rel_path)
-    if not download_media(item.get("display_uri", ""), image_abs_path, user_agent):
-        if not os.path.exists(image_abs_path):
-            image_rel_path = "assets/images/logo-hd.png?v=2"
+    # Archive the original Instagram poster locally, but render clean text-free cinema artwork on the site cards
+    archive_abs = os.path.join(site_dir, f"assets/images/poster-{post_date.strftime('%Y%m%d')}-{code}.jpg")
+    download_media(item.get("display_uri", ""), archive_abs, user_agent)
+    image_rel_path = pick_clean_art_for_game(f"{title} {caption}")
 
     return {
         "shortcode": code,
@@ -377,7 +390,7 @@ def parse_schedule_summary_item(item: Dict[str, Any], site_dir: str, user_agent:
         date_short = f"{d:02d}.{mo:02d}"
         date_key = f"{y:04d}-{mo:02d}-{d:02d}"
 
-        clean_desc_title = re.sub(r"[🪄🦊🎬🍿⚡️🔥🎃🎄✨]+", "", raw_desc).strip()
+        clean_desc_title = re.sub(r"[🪄🦊🎬🍿⚡️🔥🎃🎄✨🧩]+", "", raw_desc).strip()
         title, tag, category = infer_title_tag_category(raw_desc, fallback_title=clean_desc_title[:56] or "Выпуск Сезона 02")
         games.append({
             "shortcode": code,
@@ -394,7 +407,7 @@ def parse_schedule_summary_item(item: Dict[str, Any], site_dir: str, user_agent:
             "category": category,
             "price": "3 000 ₸",
             "desc": f"{clean_desc_title}. Бронируйте стол заранее: команды 2–10 человек или сборная для одиночных игроков.",
-            "image_path": image_rel_path,
+            "image_path": pick_clean_art_for_game(f"{title} {raw_desc}"),
             "data_game": f"{title} ({date_short} в 19:30)",
         })
 
