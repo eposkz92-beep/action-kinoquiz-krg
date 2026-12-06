@@ -210,6 +210,11 @@ section{padding:88px 20px;position:relative}
 .game-top{padding:14px 24px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:0.12em}
 .game-top strong{color:var(--gold)}
 .game-top span{color:var(--muted)}
+.seats-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;font-size:11px;font-weight:800;letter-spacing:0.08em;text-transform:uppercase;border-radius:var(--radius);border:1px solid var(--line);white-space:nowrap}
+.seats-pill.open{color:var(--emerald)!important;background:rgba(52,211,153,0.1);border-color:rgba(52,211,153,0.38)}
+.seats-pill.low{color:var(--gold)!important;background:rgba(245,197,24,0.13);border-color:rgba(245,197,24,0.52)}
+.seats-pill.full{color:#FCA5A5!important;background:rgba(239,68,68,0.14);border-color:rgba(248,113,113,0.45)}
+.poster-seats{margin:-6px 0 16px;display:flex;align-items:center;justify-content:space-between;gap:10px}
 .game-thumb{aspect-ratio:5/4;width:100%;position:relative;overflow:hidden;background:radial-gradient(circle at 50% 45%,#281748 0%,#0B0912 75%);border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:center}
 .game-thumb img{width:100%;height:100%;object-fit:cover;object-position:center;display:block;transition:transform .35s ease}
 .game-thumb img[src*="logo"]{width:auto;height:calc(100% - 36px);aspect-ratio:1/1;border-radius:50%;object-fit:cover;object-position:center}
@@ -369,8 +374,11 @@ footer{padding:64px 20px 32px;background:#050408;border-top:1px solid rgba(245,1
 .form-tip{font-size:12px;color:var(--muted);line-height:1.55;margin:0 0 18px}
 .success-box{display:none;text-align:center;padding:8px 0}
 .success-icon{color:var(--gold);margin-bottom:14px}
-.success-details{background:var(--night);border:1px solid var(--line);padding:16px;margin:0 0 24px;text-align:left;font-size:14px;color:var(--muted);line-height:1.7}
+.success-details{background:var(--night);border:1px solid var(--line);padding:16px;margin:0 0 18px;text-align:left;font-size:14px;color:var(--muted);line-height:1.7}
 .success-details b{color:var(--ink)}
+.cal-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:0 0 14px}
+.cal-btn{padding:11px 12px;font-size:11px;letter-spacing:0.08em;gap:7px}
+@media(max-width:520px){.cal-actions{grid-template-columns:1fr}}
 
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms!important;transition-duration:0.01ms!important;scroll-behavior:auto!important}}
 
@@ -1112,6 +1120,16 @@ footer{padding:64px 20px 32px;background:#050408;border-top:1px solid rgba(245,1
         <b>Взнос:</b> 3 000 ₸ с игрока<br>
         <b>Сбор команд:</b> в 19:30
       </div>
+      <div class="cal-actions" id="calActions" style="display:none">
+        <a class="btn outline cal-btn" id="googleCalLink" href="#" target="_blank" rel="noopener">
+          <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          Google Календарь
+        </a>
+        <button class="btn outline cal-btn" id="icsDownloadBtn" type="button">
+          <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          В календарь (.ics)
+        </button>
+      </div>
       <button class="btn full" type="button" onclick="closeModal()">Отлично, ждём игру!</button>
     </div>
   </div>
@@ -1122,6 +1140,224 @@ const modal = document.getElementById('regModal');
 const gameSelect = document.getElementById('game');
 const navLinks = document.getElementById('navLinks');
 const menuBtn = document.getElementById('menuBtn');
+
+// Single API origin switch (set window.KINOQUIZ_API_URL or update DEFAULT_API_ORIGIN for a custom domain)
+const DEFAULT_API_ORIGIN = 'https://136-71-1-182.sslip.io';
+function getApiBase() {
+  const h = window.location.hostname;
+  if (h === '136.71.1.182' || h === 'localhost' || h.includes('sslip.io')) return '';
+  return window.KINOQUIZ_API_URL || DEFAULT_API_ORIGIN;
+}
+
+function pluralizeSeats(n) {
+  const abs = Math.abs(Number(n) || 0) % 100;
+  const mod = abs % 10;
+  if (abs > 10 && abs < 20) return `${n} мест`;
+  if (mod === 1) return `${n} место`;
+  if (mod >= 2 && mod <= 4) return `${n} места`;
+  return `${n} мест`;
+}
+
+function formatSeatsLabel(gameInfo) {
+  if (!gameInfo) return null;
+  if (gameInfo.status === 'full' || gameInfo.seatsLeft <= 0) {
+    return { text: 'Лист ожидания', cls: 'full' };
+  }
+  if (gameInfo.status === 'low') {
+    return { text: `Осталось ${pluralizeSeats(gameInfo.seatsLeft)}`, cls: 'low' };
+  }
+  return { text: `Свободно ${pluralizeSeats(gameInfo.seatsLeft)}`, cls: 'open' };
+}
+
+function findMatchingSeatInfo(rawLabel, gamesList) {
+  const hay = String(rawLabel || '').toLowerCase();
+  if (!hay || !Array.isArray(gamesList)) return null;
+  return gamesList.find(g => {
+    const title = String(g.title || '').toLowerCase().trim();
+    const dateStr = String(g.dateStr || '').toLowerCase().trim();
+    if (title && (hay.includes(title) || title.includes(hay))) return true;
+    if (dateStr && hay.includes(dateStr)) return true;
+    return false;
+  }) || null;
+}
+
+async function loadLiveSeats() {
+  try {
+    const controller = new AbortController();
+    const tid = setTimeout(() => controller.abort(), 3500);
+    const res = await fetch(`${getApiBase()}/api/public/seats`, { signal: controller.signal });
+    clearTimeout(tid);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data || !data.ok || !Array.isArray(data.games) || data.games.length === 0) return;
+
+    // 1. Update schedule cards (.game)
+    document.querySelectorAll('.game').forEach(card => {
+      const btn = card.querySelector('button[data-game]');
+      const titleText = card.querySelector('h3')?.textContent || '';
+      const dateText = card.querySelector('.game-top strong')?.textContent || '';
+      const matched = findMatchingSeatInfo(`${btn?.dataset.game || ''} ${titleText} ${dateText}`, data.games);
+      const badge = formatSeatsLabel(matched);
+      const statusSpan = card.querySelector('.game-top span');
+      if (badge && statusSpan) {
+        statusSpan.textContent = badge.text;
+        statusSpan.className = `seats-pill ${badge.cls}`;
+      }
+    });
+
+    // 2. Update hero premiere card (.poster)
+    const poster = document.querySelector('.poster');
+    if (poster) {
+      const heroBtn = poster.querySelector('button[data-game]');
+      const heroMatched = findMatchingSeatInfo(heroBtn?.dataset.game || '', data.games) || data.games[0];
+      const badge = formatSeatsLabel(heroMatched);
+      if (badge && heroBtn) {
+        let holder = poster.querySelector('.poster-seats');
+        if (!holder) {
+          holder = document.createElement('div');
+          holder.className = 'poster-seats';
+          poster.insertBefore(holder, heroBtn);
+        }
+        holder.innerHTML = `<span style="font-size:12px;color:var(--muted)">Места в зале</span><span class="seats-pill ${badge.cls}">${escapeHtml(badge.text)}</span>`;
+      }
+    }
+  } catch (e) {
+    // Silent fallback: static "Открыта запись" remains intact if API is unreachable
+  }
+}
+
+// Calendar export (.ics + Google Calendar) with fixed UTC+5 (Asia/Almaty) math
+const RU_MONTH_MAP = {
+  'январ': 1, 'феврал': 2, 'март': 3, 'апрел': 4, 'май': 5, 'мая': 5, 'июн': 6,
+  'июл': 7, 'август': 8, 'сентябр': 9, 'октябр': 10, 'ноябр': 11, 'декабр': 12
+};
+
+function parseGameDateTimeAlmaty(gameDateStr, nowDate = new Date()) {
+  const raw = String(gameDateStr || '').toLowerCase();
+  let hour = 19;
+  let minute = 30;
+  const timeMatch = raw.match(/(\d{1,2}):(\d{2})/);
+  if (timeMatch) {
+    hour = parseInt(timeMatch[1], 10);
+    minute = parseInt(timeMatch[2], 10);
+  }
+
+  let day = null;
+  let month = null;
+  let year = nowDate.getUTCFullYear();
+
+  const numMatch = raw.match(/(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?/);
+  if (numMatch) {
+    day = parseInt(numMatch[1], 10);
+    month = parseInt(numMatch[2], 10);
+    if (numMatch[3]) year = parseInt(numMatch[3], 10);
+  } else {
+    const ruMatch = raw.match(/(\d{1,2})\s+([а-яё]+)/);
+    if (ruMatch) {
+      day = parseInt(ruMatch[1], 10);
+      const word = ruMatch[2];
+      for (const [stem, mNum] of Object.entries(RU_MONTH_MAP)) {
+        if (word.startsWith(stem)) { month = mNum; break; }
+      }
+    }
+  }
+
+  if (!day || !month || month < 1 || month > 12 || day < 1 || day > 31) {
+    // Fallback: next Tuesday at 19:30 Asia/Almaty
+    const almatyNow = new Date(nowDate.getTime() + 5 * 3600 * 1000);
+    const dow = almatyNow.getUTCDay();
+    const diff = (2 - dow + 7) % 7 || 7;
+    const nextTue = new Date(almatyNow.getTime() + diff * 86400 * 1000);
+    year = nextTue.getUTCFullYear();
+    month = nextTue.getUTCMonth() + 1;
+    day = nextTue.getUTCDate();
+  } else if (!numMatch?.[3]) {
+    // Handle Dec -> Jan year rollover cleanly
+    const almatyMonth = new Date(nowDate.getTime() + 5 * 3600 * 1000).getUTCMonth() + 1;
+    if (month < almatyMonth - 2) {
+      year += 1;
+    }
+  }
+
+  // Asia/Almaty is fixed UTC+5 (no DST)
+  const startUtc = new Date(Date.UTC(year, month - 1, day, hour - 5, minute, 0));
+  const endUtc = new Date(startUtc.getTime() + 150 * 60 * 1000);
+  return { startUtc, endUtc };
+}
+
+function toIcsUtcStamp(date) {
+  return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+}
+
+function escapeIcsText(str) {
+  return String(str || '').replace(/\\/g, '\\\\').replace(/\r?\n/g, '\\n').replace(/;/g, '\\;').replace(/,/g, '\\,');
+}
+
+function setupCalendarButtons({ gameTitle, gameDate, team, players, noTeam }) {
+  const box = document.getElementById('calActions');
+  const gLink = document.getElementById('googleCalLink');
+  const icsBtn = document.getElementById('icsDownloadBtn');
+  if (!box || !gLink || !icsBtn) return;
+
+  const { startUtc, endUtc } = parseGameDateTimeAlmaty(gameDate);
+  const startStamp = toIcsUtcStamp(startUtc);
+  const endStamp = toIcsUtcStamp(endUtc);
+  const summary = `ACTION Киноквиз — ${gameTitle}`;
+  const location = 'Караоке-бар «То Место», пр. Нуркена Абдирова, д. 5, Караганда';
+  const teamLine = noTeam ? 'Статус: Игрок без команды (подбираем состав)' : `Команда: «${team}» (${players} чел.)`;
+  const description = `${teamLine}\nВзнос: 3 000 ₸ с игрока. Сбор команд за 15 минут до старта.\n2GIS: https://2gis.kz/karaganda/search/%D0%A2%D0%BE%20%D0%BC%D0%B5%D1%81%D1%82%D0%BE%20%D0%9D%D1%83%D1%80%D0%BA%D0%B5%D0%BD%D0%B0%20%D0%90%D0%B1%D0%B4%D0%B8%D1%80%D0%BE%D0%B2%D0%B0%2C%205`;
+
+  const gParams = new URLSearchParams({
+    action: 'TEMPLATE',
+    text: summary,
+    dates: `${startStamp}/${endStamp}`,
+    location,
+    details: description
+  });
+  gLink.href = `https://calendar.google.com/calendar/render?${gParams.toString()}`;
+  gLink.onclick = () => {
+    if (typeof ym === 'function') ym(114300249, 'reachGoal', 'add_to_calendar', { provider: 'google' });
+  };
+
+  icsBtn.onclick = () => {
+    if (typeof ym === 'function') ym(114300249, 'reachGoal', 'add_to_calendar', { provider: 'ics' });
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//ACTION Kinoquiz Karaganda//Booking//RU',
+      'CALSCALE:GREGORIAN',
+      'METHOD:PUBLISH',
+      'BEGIN:VEVENT',
+      `UID:kq-${Date.now()}@action-kinoquiz-krg`,
+      `DTSTAMP:${toIcsUtcStamp(new Date())}`,
+      `DTSTART:${startStamp}`,
+      `DTEND:${endStamp}`,
+      `SUMMARY:${escapeIcsText(summary)}`,
+      `LOCATION:${escapeIcsText(location)}`,
+      `DESCRIPTION:${escapeIcsText(description)}`,
+      'BEGIN:VALARM',
+      'TRIGGER:-PT2H',
+      'ACTION:DISPLAY',
+      'DESCRIPTION:Через 2 часа старт ACTION Киноквиз в баре «То Место»!',
+      'END:VALARM',
+      'END:VEVENT',
+      'END:VCALENDAR'
+    ].join('\r\n');
+    const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'action-kinoquiz.ics';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  box.style.display = 'grid';
+}
+
+loadLiveSeats();
 
 function escapeHtml(str) {
   if (!str) return '';
@@ -1426,9 +1662,7 @@ document.getElementById('regForm').addEventListener('submit', async e => {
     closeModal();
   }
 
-  const isDirectHost = window.location.hostname === '136.71.1.182' || window.location.hostname === 'localhost' || window.location.hostname.includes('sslip.io');
-  const apiBase = isDirectHost ? '' : (window.KINOQUIZ_API_URL || 'https://136-71-1-182.sslip.io');
-  const apiUrl = `${apiBase}/api/public/book`;
+  const apiUrl = `${getApiBase()}/api/public/book`;
 
   const utmTag = getSavedUtmSummary();
   const notesText = (noTeam ? '[ИЩЕТ КОМАНДУ] ' : '') + `Лига: ${league}` + (utmTag ? ` | UTM: ${utmTag}` : '');
@@ -1471,6 +1705,15 @@ document.getElementById('regForm').addEventListener('submit', async e => {
           descEl.innerHTML = `Команда «<b>${escapeHtml(team)}</b>» (${escapeHtml(players)} чел., капитан <b>${escapeHtml(captain)}</b>) записана на «<b>${escapeHtml(cleanGameTitle)}</b>»!<br><b>Дата проведения:</b> ${escapeHtml(gameDate)}<br><br>Мы отправили подтверждение на ваш номер <b>${escapeHtml(phone)}</b> в WhatsApp.`;
         }
       }
+
+      setupCalendarButtons({
+        gameTitle: cleanGameTitle,
+        gameDate,
+        team,
+        players,
+        noTeam
+      });
+      loadLiveSeats();
 
       if (typeof ym === 'function') {
         ym(114300249, 'reachGoal', 'booking_success', {

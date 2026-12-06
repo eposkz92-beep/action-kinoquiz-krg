@@ -39,14 +39,19 @@ export function handleAcmeChallenge(req, res) {
 }
 
 /**
- * Checks whether an existing PEM certificate is valid for at least minDaysRemaining.
+ * Checks whether an existing PEM certificate is valid for at least minDaysRemaining
+ * and (when domain is provided) matches that hostname.
  * @param {string} certPem
  * @param {number} minDaysRemaining
+ * @param {string} [domain]
  * @returns {boolean}
  */
-export function isCertValid(certPem, minDaysRemaining = 14) {
+export function isCertValid(certPem, minDaysRemaining = 14, domain = '') {
   try {
     const x509 = new crypto.X509Certificate(certPem);
+    if (domain && typeof x509.checkHost === 'function' && !x509.checkHost(domain)) {
+      return false;
+    }
     const validTo = new Date(x509.validTo);
     const msRemaining = validTo.getTime() - Date.now();
     const daysRemaining = msRemaining / (1000 * 60 * 60 * 24);
@@ -101,7 +106,7 @@ export async function startHttpsServer({ requestHandler, logger, config, dataDir
     try {
       const existingCert = fs.readFileSync(certPath, 'utf8');
       const existingKey = fs.readFileSync(keyPath, 'utf8');
-      if (isCertValid(existingCert, 14)) {
+      if (isCertValid(existingCert, 14, domain)) {
         certPem = existingCert;
         keyPem = existingKey;
         logger.info({ domain, certPath }, 'Existing SSL certificate loaded from disk and is valid');

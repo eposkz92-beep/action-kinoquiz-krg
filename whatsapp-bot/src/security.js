@@ -51,16 +51,81 @@ export function getClientIp(req) {
  * @param {number} [options.lockoutDurationMs=900000] - Lockout duration (default 15 minutes)
  * @returns {Object} Security manager instance
  */
+const SESSION_COOKIE_NAME = 'kq_session';
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
 export function createSecurityManager({
   adminUser = 'admin',
   adminPassword = '',
   apiSecret = '',
   allowQueryToken = false,
   maxFailedAttempts = 5,
-  lockoutDurationMs = 15 * 60 * 1000
+  lockoutDurationMs = 15 * 60 * 1000,
+  sessionTtlMs = 7 * 24 * 60 * 60 * 1000
 } = {}) {
   const failedAttempts = new Map();
   const MAX_TRACKED_IPS = 2000;
+  const sessionSigningKey = adminPassword
+    ? crypto.createHash('sha256').update(`kq-session:${adminUser}:${adminPassword}:${apiSecret}`).digest()
+    : null;
+
+  function verifyCredentials(username, password) {
+    if (!adminPassword) return false;
+    return safeEqual(String(username || ''), adminUser) && safeEqual(String(password || ''), adminPassword);
+  }
+
+  function createSessionToken(now = Date.now()) {
+    if (!sessionSigningKey) return null;
+    const expiresAt = now + sessionTtlMs;
+    const payload = `${Buffer.from(adminUser, 'utf8').toString('base64url')}.${expiresAt}`;
+    const sig = crypto.createHmac('sha256', sessionSigningKey).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+  }
+
+  function verifySessionToken(token, now = Date.now()) {
+    if (!sessionSigningKey || !token || typeof token !== 'string') return false;
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const [userB64, expStr, sig] = parts;
+    const expiresAt = Number(expStr);
+    if (!Number.isFinite(expiresAt) || expiresAt <= now) return false;
+    const payload = `${userB64}.${expStr}`;
+    const expectedSig = crypto.createHmac('sha256', sessionSigningKey).update(payload).digest('base64url');
+    if (!safeEqual(sig, expectedSig)) return false;
+    try {
+      const decodedUser = Buffer.from(userB64, 'base64url').toString('utf8');
+      return safeEqual(decodedUser, adminUser);
+    } catch {
+      return false;
+    }
+  }
+
+  function buildSessionCookie(token, { secure = false, clear = false } = {}) {
+    const secureFlag = secure ? '; Secure' : '';
+    if (clear) {
+      return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`;
+    }
+    const maxAgeSec = Math.max(60, Math.floor(sessionTtlMs / 1000));
+    return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secureFlag}`;
+  }
 
   function pruneFailedAttempts(now) {
     for (const [ip, rec] of failedAttempts) {
@@ -131,6 +196,9 @@ export function createSecurityManager({
       pathname === '/manifest.json' ||
       pathname === '/api/health' ||
       pathname === '/api/public/book' ||
+      pathname === '/api/public/seats' ||
+      pathname === '/api/login' ||
+      pathname === '/api/logout' ||
       pathname.startsWith('/.well-known/acme-challenge/')
     ) {
       return true;
@@ -173,33 +241,49 @@ export function createSecurityManager({
         const decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf8');
         const [u, ...pParts] = decoded.split(':');
         const p = pParts.join(':');
-        if (safeEqual(u, adminUser) && safeEqual(p, adminPassword)) {
+        if (verifyCredentials(u, p)) {
           return true;
         }
       } catch (e) {}
+    }
+
+    // 3. Signed HttpOnly session cookie (used by the HTML login form)
+    const cookies = parseCookies(req.headers?.cookie);
+    if (cookies[SESSION_COOKIE_NAME] && verifySessionToken(cookies[SESSION_COOKIE_NAME])) {
+      return true;
     }
 
     return false;
   }
 
   /**
-   * Sends 401 Unauthorized response with WWW-Authenticate header.
+   * Sends 401 Unauthorized response.
+   * For interactive browser HTML requests, serves a styled login form without triggering
+   * a blocking Basic Auth browser modal (works cleanly on mobile and embedded webviews).
    * @param {import('node:http').ServerResponse} res
+   * @param {import('node:http').IncomingMessage} [req]
    */
-  function sendUnauthorized(res) {
-    res.writeHead(401, {
+  function sendUnauthorized(res, req = null) {
+    const accept = String(req?.headers?.accept || '');
+    const isHtmlBrowser = accept.includes('text/html');
+    const headers = {
       'Content-Type': 'text/html; charset=utf-8',
-      'WWW-Authenticate': 'Basic realm="ACTION Kinoquiz Admin Area"',
       'X-Content-Type-Options': 'nosniff',
-      'X-Frame-Options': 'DENY'
-    });
+      'X-Frame-Options': 'DENY',
+      'Cache-Control': 'no-store'
+    };
+    if (!isHtmlBrowser) {
+      headers['WWW-Authenticate'] = 'Basic realm="ACTION Kinoquiz Admin Area"';
+    }
+    res.writeHead(401, headers);
     res.end(`<!DOCTYPE html>
 <html lang="ru">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>401 Unauthorized | ACTION Киноквиз</title>
+  <title>Вход в панель | ACTION Киноквиз</title>
   <style>
+    * { box-sizing: border-box; }
     body {
       background: #0b0914;
       color: #f3f4f6;
@@ -210,38 +294,123 @@ export function createSecurityManager({
       min-height: 100vh;
       margin: 0;
       padding: 16px;
-      box-sizing: border-box;
     }
     .card {
       background: #131127;
       border: 1px solid #2e2850;
       border-radius: 16px;
-      padding: 32px 24px;
-      text-align: center;
-      max-width: 420px;
+      padding: 32px 26px;
+      max-width: 400px;
       width: 100%;
-      box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+      box-shadow: 0 18px 40px rgba(0,0,0,0.55);
     }
-    h2 { color: #ef4444; margin-top: 0; font-size: 22px; }
-    p { color: #9ca3af; font-size: 14px; line-height: 1.5; margin: 12px 0 20px; }
     .badge {
       display: inline-block;
-      background: rgba(239, 68, 68, 0.15);
-      color: #f87171;
-      padding: 6px 14px;
+      background: rgba(245, 158, 11, 0.14);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.32);
+      padding: 5px 12px;
       border-radius: 20px;
       font-size: 12px;
-      font-weight: 600;
-      margin-bottom: 16px;
+      font-weight: 700;
+      margin-bottom: 14px;
+    }
+    h2 { color: #f8fafc; margin: 0 0 8px; font-size: 22px; }
+    p { color: #9ca3af; font-size: 13.5px; line-height: 1.5; margin: 0 0 22px; }
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 700;
+      color: #cbd5e1;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      margin-bottom: 6px;
+    }
+    input {
+      width: 100%;
+      background: #0b0914;
+      border: 1px solid #352e5c;
+      color: #f8fafc;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 15px;
+      margin-bottom: 14px;
+      outline: none;
+    }
+    input:focus { border-color: #f59e0b; }
+    button {
+      width: 100%;
+      background: linear-gradient(135deg, #f59e0b, #d97706);
+      color: #0b0914;
+      border: 0;
+      border-radius: 10px;
+      padding: 13px 16px;
+      font-size: 15px;
+      font-weight: 800;
+      cursor: pointer;
+      margin-top: 4px;
+    }
+    button:disabled { opacity: 0.65; cursor: wait; }
+    .err {
+      display: none;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.35);
+      color: #fca5a5;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 13px;
+      margin-bottom: 14px;
     }
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="badge">🔒 Доступ ограничен</div>
-    <h2>Требуется авторизация</h2>
-    <p>Панель управления и данные участников защищены паролем. Пожалуйста, введите логин и пароль администратора в окне входа вашего браузера.</p>
+    <div class="badge">🔒 ACTION Киноквиз · Админка</div>
+    <h2>Вход для организаторов</h2>
+    <p>Введите логин и пароль из <code>whatsapp-bot/.env</code>, чтобы открыть список броней, QR WhatsApp и рассылки.</p>
+    <div id="err" class="err" role="alert"></div>
+    <form id="loginForm">
+      <label for="username">Логин</label>
+      <input id="username" name="username" type="text" autocomplete="username" value="admin" required>
+      <label for="password">Пароль</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Введите пароль" required autofocus>
+      <button id="submitBtn" type="submit">Войти в панель</button>
+    </form>
   </div>
+  <script>
+    document.getElementById('loginForm').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      var errEl = document.getElementById('err');
+      var btn = document.getElementById('submitBtn');
+      errEl.style.display = 'none';
+      btn.disabled = true;
+      btn.textContent = 'Проверяем...';
+      try {
+        var res = await fetch('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({
+            username: document.getElementById('username').value.trim(),
+            password: document.getElementById('password').value
+          })
+        });
+        var data = await res.json().catch(function () { return {}; });
+        if (res.ok && data.ok) {
+          window.location.reload();
+          return;
+        }
+        errEl.textContent = data.error || 'Неверный логин или пароль';
+        errEl.style.display = 'block';
+      } catch (err) {
+        errEl.textContent = 'Ошибка соединения с сервером. Попробуйте ещё раз.';
+        errEl.style.display = 'block';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Войти в панель';
+      }
+    });
+  </script>
 </body>
 </html>`);
   }
@@ -267,6 +436,10 @@ export function createSecurityManager({
     recordFailure,
     recordSuccess,
     isPublicPath,
+    verifyCredentials,
+    createSessionToken,
+    verifySessionToken,
+    buildSessionCookie,
     authenticateRequest,
     sendUnauthorized,
     sendRateLimited

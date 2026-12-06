@@ -26,6 +26,9 @@ export const config = {
   logLevel: process.env.LOG_LEVEL || (process.env.NODE_ENV === 'test' ? 'silent' : 'info'),
   port: parseIntSafe(process.env.PORT, 3000),
   qrPort: parseIntSafe(process.env.QR_PORT, 3000),
+  httpsPort: parseIntSafe(process.env.HTTPS_PORT, 0),
+  sslDomain: process.env.SSL_DOMAIN || '136-71-1-182.sslip.io',
+  adminEmail: process.env.ADMIN_EMAIL || 'admin@action-kinoquiz.kz',
   bindHost: process.env.BIND_HOST || '0.0.0.0', // Open web server on all network interfaces
   dbPath: process.env.DB_PATH || path.join(botRootDir, 'data', 'kinoquiz.db'),
   authDir: process.env.AUTH_DIR || path.join(botRootDir, 'auth_info_baileys'),
@@ -64,6 +67,7 @@ export const config = {
     location: process.env.QUIZ_LOCATION || 'Караоке-бар «То Место», г. Караганда, пр. Нуркена Абдирова, д. 5',
     address2GisUrl: 'https://2gis.kz/karaganda/search/%D0%A2%D0%BE%20%D0%BC%D0%B5%D1%81%D1%82%D0%BE%20%D0%9D%D1%83%D1%80%D0%BA%D0%B5%D0%BD%D0%B0%20%D0%90%D0%B1%D0%B4%D0%B8%D1%80%D0%BE%D0%B2%D0%B0%2C%205',
     pricePerPlayer: parseIntSafe(process.env.QUIZ_PRICE_PER_PLAYER, 3000),
+    venueCapacity: parseIntSafe(process.env.VENUE_CAPACITY, 60),
     organizerPhone: process.env.ORGANIZER_PHONE || '+7 701 186 31 90',
     organizerWaLink: 'https://wa.me/77011863190',
     minPlayers: 2,
