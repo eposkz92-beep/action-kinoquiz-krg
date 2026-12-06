@@ -119,6 +119,18 @@ export function initDatabase(dbPath = ':memory:') {
     );
   `);
 
+  // Safe idempotent migrations for existing production kinoquiz.db files
+  const bookingCols = new Set(db.prepare('PRAGMA table_info(bookings);').all().map((c) => c.name));
+  if (!bookingCols.has('checked_in')) {
+    db.exec('ALTER TABLE bookings ADD COLUMN checked_in INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!bookingCols.has('paid')) {
+    db.exec('ALTER TABLE bookings ADD COLUMN paid INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!bookingCols.has('rsvp_status')) {
+    db.exec("ALTER TABLE bookings ADD COLUMN rsvp_status TEXT NOT NULL DEFAULT 'pending';");
+  }
+
   // Prepared statements for teams
   const stmtTeamUpsert = db.prepare(`
     INSERT INTO teams (name, captain_name, captain_phone, default_players_count, updated_at)
@@ -326,6 +338,75 @@ export function initDatabase(dbPath = ':memory:') {
       const offset = `-${Math.max(1, Number(windowMinutes) || 5)} minutes`;
       return stmtBookingRecentDup.get(normPhone, cleanGame, offset) || null;
     },
+    findLatestActiveByPhone(phone) {
+      const digits = String(phone || '').replace(/\D/g, '');
+      if (digits.length < 7) return null;
+      const tail = digits.slice(-10);
+      const rows = db.prepare(`
+        SELECT * FROM bookings
+        WHERE status IN ('confirmed', 'waitlist')
+        ORDER BY id DESC LIMIT 200;
+      `).all();
+      return rows.find((r) => String(r.captain_phone || '').replace(/\D/g, '').endsWith(tail)) || null;
+    },
+    update(id, fields = {}) {
+      const numId = Number(id);
+      if (!numId) return null;
+      const existing = stmtBookingGetById.get(numId);
+      if (!existing) return null;
+
+      const sets = [];
+      const params = [];
+
+      if (fields.teamName !== undefined || fields.team_name !== undefined) {
+        const val = cleanStr(fields.teamName ?? fields.team_name);
+        if (val) { sets.push('team_name = ?'); params.push(val); }
+      }
+      if (fields.captainName !== undefined || fields.captain_name !== undefined) {
+        const val = cleanStr(fields.captainName ?? fields.captain_name);
+        if (val) { sets.push('captain_name = ?'); params.push(val); }
+      }
+      if (fields.captainPhone !== undefined || fields.captain_phone !== undefined) {
+        const val = normalizePhone(fields.captainPhone ?? fields.captain_phone);
+        if (val) { sets.push('captain_phone = ?'); params.push(val); }
+      }
+      if (fields.playersCount !== undefined || fields.players_count !== undefined) {
+        const num = Math.min(30, Math.max(1, parseInt(fields.playersCount ?? fields.players_count, 10) || 1));
+        sets.push('players_count = ?');
+        params.push(num);
+      }
+      if (fields.status !== undefined) {
+        const st = cleanStr(fields.status);
+        if (['confirmed', 'cancelled', 'waitlist'].includes(st)) {
+          sets.push('status = ?');
+          params.push(st);
+        }
+      }
+      if (fields.notes !== undefined) {
+        sets.push('notes = ?');
+        params.push(cleanStr(fields.notes) || null);
+      }
+      if (fields.checkedIn !== undefined || fields.checked_in !== undefined) {
+        sets.push('checked_in = ?');
+        params.push((fields.checkedIn ?? fields.checked_in) ? 1 : 0);
+      }
+      if (fields.paid !== undefined) {
+        sets.push('paid = ?');
+        params.push(fields.paid ? 1 : 0);
+      }
+      if (fields.rsvpStatus !== undefined || fields.rsvp_status !== undefined) {
+        const rsvp = cleanStr(fields.rsvpStatus ?? fields.rsvp_status);
+        if (['pending', 'yes', 'no'].includes(rsvp)) {
+          sets.push('rsvp_status = ?');
+          params.push(rsvp);
+        }
+      }
+
+      if (sets.length === 0) return existing;
+      sets.push("updated_at = datetime('now', 'localtime')");
+      const sql = `UPDATE bookings SET ${sets.join(', ')} WHERE id = ? RETURNING *;`;
+      return db.prepare(sql).get(...params, numId) || null;
+    },
     list({ gameTitle, gameDate, status, limit = 100 } = {}) {
       const lim = Number(limit) || 100;
       const conditions = [];
@@ -376,6 +457,18 @@ export function initDatabase(dbPath = ':memory:') {
         return stmtLogListByCampaign.all(cleanStr(campaign), lim);
       }
       return stmtLogListAll.all(lim);
+    },
+    hasRecentCampaign(phone, campaign, hours = 24) {
+      const digits = String(phone || '').replace(/\D/g, '');
+      if (digits.length < 7 || !campaign) return false;
+      const tail = digits.slice(-10);
+      const offset = `-${Math.max(1, Number(hours) || 24)} hours`;
+      const rows = db.prepare(`
+        SELECT recipient_phone FROM broadcast_logs
+        WHERE campaign = ? AND status = 'sent' AND sent_at >= datetime('now', 'localtime', ?)
+        ORDER BY id DESC LIMIT 300;
+      `).all(cleanStr(campaign), offset);
+      return rows.some((r) => String(r.recipient_phone || '').replace(/\D/g, '').endsWith(tail));
     }
   };
 

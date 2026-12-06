@@ -139,11 +139,15 @@ export function formatBookingAlert(booking, options = {}) {
     teamName.toLowerCase().includes('без команды')
   );
 
-  const header = isNoTeam
-    ? '⚠️ <b>НОВАЯ ЗАЯВКА: ИГРОК БЕЗ КОМАНДЫ!</b> 🙋‍♂️'
-    : isWeb
-      ? '🌐 <b>НОВАЯ ЗАЯВКА С САЙТА — ACTION КИНОКВИЗ</b>'
-      : '🎟️ <b>НОВАЯ БРОНЬ СТОЛА — ACTION КИНОКВИЗ</b>';
+  const isWaitlist = b.status === 'waitlist' || Boolean(notes && notes.includes('ЛИСТ ОЖИДАНИЯ')) || Boolean(options.isWaitlist);
+
+  const header = isWaitlist
+    ? '⏳ <b>ЛИСТ ОЖИДАНИЯ (ЗАЛ ПОЛОН) — ACTION КИНОКВИЗ</b>'
+    : isNoTeam
+      ? '⚠️ <b>НОВАЯ ЗАЯВКА: ИГРОК БЕЗ КОМАНДЫ!</b> 🙋‍♂️'
+      : isWeb
+        ? '🌐 <b>НОВАЯ ЗАЯВКА С САЙТА — ACTION КИНОКВИЗ</b>'
+        : '🎟️ <b>НОВАЯ БРОНЬ СТОЛА — ACTION КИНОКВИЗ</b>';
 
   const sourceBadge = isWeb
     ? '🌐 <b>Официальный сайт</b> (онлайн-форма)'
@@ -455,9 +459,63 @@ export async function sendBroadcastLaunchAlert(payload, customConfig = null, opt
   return sendTelegramMessage(text, customConfig, options);
 }
 
+/**
+ * Sends a binary document (e.g., XLSX schedule or SQLite DB backup) to all configured Telegram chats.
+ * Never throws; returns { success, error }.
+ */
+export async function sendTelegramDocument(buffer, filename, caption = '', customConfig = null, options = {}) {
+  try {
+    const cfg = customConfig || config;
+    const botToken = cfg?.botToken || cfg?.telegram?.botToken || '';
+    let targetChats = [];
+    if (customConfig && (customConfig.chatId || customConfig.telegram?.chatId)) {
+      targetChats = [String(customConfig.chatId || customConfig.telegram?.chatId)];
+    } else {
+      if (cfg?.chatId) targetChats.push(String(cfg.chatId));
+      if (cfg?.telegram?.chatId) targetChats.push(String(cfg.telegram.chatId));
+      if (cfg?.telegram?.adminChatId) targetChats.push(String(cfg.telegram.adminChatId));
+      if (Array.isArray(cfg?.telegram?.chatIds)) {
+        targetChats.push(...cfg.telegram.chatIds.map(String));
+      }
+    }
+    targetChats = [...new Set(targetChats.filter(Boolean))];
+    if (!botToken || targetChats.length === 0) {
+      return { success: false, skipped: true, error: 'Telegram botToken or chatId is not configured' };
+    }
+
+    const fetchFn = options.fetch || globalThis.fetch;
+    const mime = options.mimeType || 'application/octet-stream';
+    const url = `https://api.telegram.org/bot${botToken}/sendDocument`;
+    let anySuccess = false;
+    let lastError = null;
+
+    for (const chatId of targetChats) {
+      const form = new FormData();
+      form.append('chat_id', chatId);
+      if (caption) {
+        form.append('caption', caption.slice(0, 1024));
+        form.append('parse_mode', 'HTML');
+      }
+      form.append('document', new Blob([buffer], { type: mime }), filename);
+      const res = await fetchFn(url, { method: 'POST', body: form });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        anySuccess = true;
+      } else {
+        lastError = data?.description || `HTTP ${res.status}`;
+      }
+    }
+
+    return anySuccess ? { success: true } : { success: false, error: lastError || 'Document upload failed' };
+  } catch (err) {
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
 export default {
   sendBookingAlert,
   sendTelegramMessage,
+  sendTelegramDocument,
   sendBroadcastLaunchAlert,
   formatBookingAlert,
   escapeHtml,

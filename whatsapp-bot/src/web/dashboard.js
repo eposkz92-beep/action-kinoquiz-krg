@@ -6,7 +6,7 @@ import { escapeHtml, formatBookingDate } from '../db/exportCsv.js';
 import { getGamesArchive } from '../games/gamesArchive.js';
 
 function matchesGame(booking, game) {
-  if (!booking || booking.status === 'cancelled') return false;
+  if (!booking || booking.status === 'cancelled' || booking.status === 'waitlist') return false;
   const gTitle = String(booking.game_title || '').toLowerCase().trim();
   const gDate = String(booking.game_date || '').toLowerCase().trim();
   const target = String(game.title || '').toLowerCase().trim();
@@ -69,8 +69,11 @@ export function renderWebDashboard({ db, config, activeGames, isConnected, botPh
   const bookings = db.bookings.list({ limit: 1000 }) || [];
   const contactsCount = db.contacts ? db.contacts.list({ limit: 1000 }).length : 0;
   const pricePerPlayer = Number(config.quiz?.pricePerPlayer) || 3000;
-  const totalPlayers = bookings.reduce((sum, b) => sum + (Number(b.players_count) || 0), 0);
+  const activeBookings = bookings.filter((b) => b.status !== 'cancelled' && b.status !== 'waitlist');
+  const totalPlayers = activeBookings.reduce((sum, b) => sum + (Number(b.players_count) || 0), 0);
   const totalRevenue = totalPlayers * pricePerPlayer;
+  const checkedInPlayers = activeBookings.filter((b) => b.checked_in).reduce((sum, b) => sum + (Number(b.players_count) || 0), 0);
+  const paidRevenue = activeBookings.filter((b) => b.paid).reduce((sum, b) => sum + (Number(b.players_count) || 0) * pricePerPlayer, 0);
   const venueCapacity = Number(config.quiz?.venueCapacity) || 60;
 
   // 0. Historical Games Archive
@@ -153,7 +156,18 @@ export function renderWebDashboard({ db, config, activeGames, isConnected, botPh
 
     const statusBadge = b.status === 'cancelled'
       ? '<span class="badge badge-red">Отменена</span>'
+      : b.status === 'waitlist'
+      ? '<span class="badge" style="background:rgba(245,158,11,0.18);color:#fbbf24;border:1px solid rgba(245,158,11,0.4);">⏳ Лист ожидания</span>'
       : '<span class="badge badge-emerald">✅ Подтверждена</span>';
+
+    const rsvpBadge = b.rsvp_status === 'yes'
+      ? '<div style="margin-top:4px;font-size:11px;color:#34d399;font-weight:700;">RSVP: + (будут)</div>'
+      : b.rsvp_status === 'no'
+      ? '<div style="margin-top:4px;font-size:11px;color:#f87171;font-weight:700;">RSVP: - (отмена)</div>'
+      : '';
+
+    const isCheckedIn = Boolean(b.checked_in);
+    const isPaid = Boolean(b.paid);
 
     const isNoTeam = Boolean(
       (b.notes && b.notes.includes('ИЩЕТ КОМАНДУ')) ||
@@ -162,7 +176,7 @@ export function renderWebDashboard({ db, config, activeGames, isConnected, botPh
     );
 
     return `
-      <tr id="booking-row-${b.id}" class="booking-row ${isNoTeam ? 'row-no-team' : ''}" data-game="${escapeHtml(b.game_title || '')}" data-players="${players}" data-sum="${sum}" ${isNoTeam ? 'style="background:rgba(245, 158, 11, 0.06);"' : ''}>
+      <tr id="booking-row-${b.id}" class="booking-row ${isNoTeam ? 'row-no-team' : ''}" data-id="${b.id}" data-team="${escapeHtml(b.team_name || '')}" data-captain="${escapeHtml(b.captain_name || '')}" data-phone="${escapeHtml(rawPhone)}" data-notes="${escapeHtml(b.notes || '')}" data-status="${escapeHtml(b.status || 'confirmed')}" data-game="${escapeHtml(b.game_title || '')}" data-players="${players}" data-sum="${sum}" data-checked-in="${isCheckedIn ? '1' : '0'}" data-paid="${isPaid ? '1' : '0'}" ${isNoTeam ? 'style="background:rgba(245, 158, 11, 0.06);"' : ''}>
         <td class="cell-center text-muted"><b>${b.id || (i + 1)}</b></td>
         <td class="cell-date">${escapeHtml(formatBookingDate(b.created_at))}</td>
         <td class="cell-team">
@@ -179,9 +193,16 @@ export function renderWebDashboard({ db, config, activeGames, isConnected, botPh
         <td class="cell-date"><b>${escapeHtml(b.game_date)}</b></td>
         <td class="cell-sum">${sum.toLocaleString('ru-RU')} ₸</td>
         <td class="cell-center">${sourceBadge}</td>
-        <td class="cell-center">${statusBadge}</td>
         <td class="cell-center">
-          <button onclick="deleteBooking(${b.id})" class="del-btn" title="Удалить бронь">🗑️</button>
+          ${statusBadge}${rsvpBadge}
+          <div style="display:flex;gap:4px;justify-content:center;margin-top:6px;">
+            <button type="button" onclick="toggleBookingFlag(${b.id}, 'checkedIn', this)" data-active="${isCheckedIn ? '1' : '0'}" style="border:1px solid ${isCheckedIn ? '#10b981' : 'rgba(255,255,255,0.16)'};background:${isCheckedIn ? 'rgba(16,185,129,0.2)' : 'transparent'};color:${isCheckedIn ? '#34d399' : '#9ca3af'};border-radius:6px;padding:3px 7px;font-size:11px;font-weight:700;cursor:pointer;" title="Отметить прибытие команды">${isCheckedIn ? '✓ В зале' : 'Ждём'}</button>
+            <button type="button" onclick="toggleBookingFlag(${b.id}, 'paid', this)" data-active="${isPaid ? '1' : '0'}" style="border:1px solid ${isPaid ? '#f59e0b' : 'rgba(255,255,255,0.16)'};background:${isPaid ? 'rgba(245,158,11,0.2)' : 'transparent'};color:${isPaid ? '#fbbf24' : '#9ca3af'};border-radius:6px;padding:3px 7px;font-size:11px;font-weight:700;cursor:pointer;" title="Отметить оплату">${isPaid ? '💵 Опл.' : 'Не опл.'}</button>
+          </div>
+        </td>
+        <td class="cell-center" style="white-space:nowrap;">
+          <button type="button" onclick="openEditBookingModal(${b.id})" class="del-btn" style="margin-right:4px;" title="Редактировать бронь">✏️</button>
+          <button type="button" onclick="deleteBooking(${b.id})" class="del-btn" title="Удалить бронь">🗑️</button>
         </td>
       </tr>
     `;
@@ -1071,6 +1092,102 @@ export function renderWebDashboard({ db, config, activeGames, isConnected, botPh
       }
     }
 
+    async function toggleBookingFlag(id, field, btn) {
+      const nextVal = btn.getAttribute('data-active') !== '1';
+      btn.disabled = true;
+      try {
+        const res = await apiFetch('/api/bookings/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id, [field]: nextVal })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          window.location.reload();
+        } else {
+          alert('Ошибка обновления: ' + (data.error || 'не удалось сохранить'));
+        }
+      } catch (e) {
+        alert('Ошибка сети при обновлении статуса');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function openEditBookingModal(id) {
+      const row = document.getElementById('booking-row-' + id);
+      if (!row) return;
+      document.getElementById('eBookingId').value = id;
+      document.getElementById('eTeamName').value = row.getAttribute('data-team') || '';
+      document.getElementById('eCaptainName').value = row.getAttribute('data-captain') || '';
+      document.getElementById('eCaptainPhone').value = row.getAttribute('data-phone') || '+7 ';
+      document.getElementById('ePlayersCount').value = row.getAttribute('data-players') || '5';
+      document.getElementById('eStatus').value = row.getAttribute('data-status') || 'confirmed';
+      document.getElementById('eNotes').value = row.getAttribute('data-notes') || '';
+      const errEl = document.getElementById('editModalError');
+      if (errEl) errEl.style.display = 'none';
+      const modal = document.getElementById('editBookingModal');
+      if (modal) modal.style.display = 'flex';
+    }
+
+    function closeEditBookingModal() {
+      const modal = document.getElementById('editBookingModal');
+      if (modal) modal.style.display = 'none';
+    }
+
+    async function submitEditBooking(event) {
+      event.preventDefault();
+      const errEl = document.getElementById('editModalError');
+      const btn = document.getElementById('eSubmitBtn');
+      if (errEl) errEl.style.display = 'none';
+      if (btn) { btn.disabled = true; btn.innerText = '⏳ Сохраняем...'; }
+      try {
+        const res = await apiFetch('/api/bookings/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: Number(document.getElementById('eBookingId').value),
+            teamName: document.getElementById('eTeamName').value.trim(),
+            captainName: document.getElementById('eCaptainName').value.trim(),
+            captainPhone: document.getElementById('eCaptainPhone').value.trim(),
+            playersCount: Number(document.getElementById('ePlayersCount').value) || 1,
+            status: document.getElementById('eStatus').value,
+            notes: document.getElementById('eNotes').value.trim()
+          })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          closeEditBookingModal();
+          window.location.reload();
+        } else if (errEl) {
+          errEl.innerText = 'Ошибка: ' + (data.error || 'Не удалось сохранить');
+          errEl.style.display = 'block';
+        }
+      } catch (e) {
+        if (errEl) { errEl.innerText = 'Ошибка сети при сохранении'; errEl.style.display = 'block'; }
+      } finally {
+        if (btn) { btn.disabled = false; btn.innerText = '💾 Сохранить изменения'; }
+      }
+    }
+
+    async function triggerTelegramBackup() {
+      const span = document.getElementById('backup-btn-title');
+      if (span) span.innerText = '⏳ Отправка...';
+      try {
+        const res = await apiFetch('/api/ops/backup', { method: 'POST' });
+        const data = await res.json();
+        if (data.ok) {
+          alert('✅ Резервная копия базы SQLite отправлена в Telegram-чат организаторов!');
+        } else {
+          alert('⚠️ Не удалось отправить бэкап: ' + (data.error || 'проверьте Telegram в .env'));
+        }
+      } catch (e) {
+        alert('⚠️ Ошибка соединения с сервером');
+      } finally {
+        if (span) span.innerText = 'Бэкап в Telegram';
+      }
+    }
+
     async function deleteBooking(id) {
       const row = document.getElementById('booking-row-' + id);
       const teamName = row ? (row.querySelector('.team-name')?.innerText || '#' + id) : '#' + id;
@@ -1759,14 +1876,14 @@ export function renderWebDashboard({ db, config, activeGames, isConnected, botPh
         <div class="metric-icon">👥</div>
         <div>
           <div class="metric-val">${totalPlayers}</div>
-          <div class="metric-lbl">Всего участников</div>
+          <div class="metric-lbl">Участников (в зале: <b>${checkedInPlayers}</b>)</div>
         </div>
       </div>
       <div class="metric-card">
         <div class="metric-icon">💰</div>
         <div>
           <div class="metric-val">${totalRevenue.toLocaleString('ru-RU')} ₸</div>
-          <div class="metric-lbl">Общая сумма (${pricePerPlayer.toLocaleString('ru-RU')} ₸/чел)</div>
+          <div class="metric-lbl">Оплачено: <b style="color:#34d399">${paidRevenue.toLocaleString('ru-RU')} ₸</b></div>
         </div>
       </div>
       <div class="metric-card">
@@ -1829,6 +1946,14 @@ export function renderWebDashboard({ db, config, activeGames, isConnected, botPh
             <span class="btn-desc-sub">Синхронизация расписания с GitHub</span>
           </div>
         </button>
+
+        <button id="backup-btn" onclick="triggerTelegramBackup()" class="export-action-btn btn-csv-card">
+          <div class="btn-icon-large">💾</div>
+          <div class="btn-content">
+            <span id="backup-btn-title" class="btn-title-main">Бэкап в Telegram</span>
+            <span class="btn-desc-sub">Отправить копию базы SQLite в чат</span>
+          </div>
+        </button>
       </div>
     </div>
 
@@ -1874,8 +1999,8 @@ export function renderWebDashboard({ db, config, activeGames, isConnected, botPh
               <th>Дата игры</th>
               <th>К оплате</th>
               <th class="cell-center">Источник</th>
-              <th class="cell-center">Статус</th>
-              <th class="cell-center" style="width: 50px;">Удалить</th>
+              <th class="cell-center">Статус / Чек-ин</th>
+              <th class="cell-center" style="width: 84px;">Действия</th>
             </tr>
           </thead>
           <tbody>
@@ -2134,6 +2259,55 @@ export function renderWebDashboard({ db, config, activeGames, isConnected, botPh
         <div class="modal-actions">
           <button type="button" class="btn-cancel" onclick="closeBroadcastModal()">Отмена</button>
           <button type="submit" id="bcSubmitBtn" class="btn-submit">🚀 Запустить рассылку</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  <!-- Modal for Editing Existing Booking -->
+  <div id="editBookingModal" class="modal-backdrop" style="display: none;" onclick="if(event.target === this) closeEditBookingModal()">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title">✏️ Редактировать бронь</div>
+        <button type="button" class="modal-close" onclick="closeEditBookingModal()">✕</button>
+      </div>
+      <form id="editBookingForm" onsubmit="submitEditBooking(event)">
+        <input type="hidden" id="eBookingId">
+        <div class="form-group">
+          <label class="form-label">Название команды <span class="req">*</span></label>
+          <input type="text" id="eTeamName" class="form-input" required>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">Капитан <span class="req">*</span></label>
+            <input type="text" id="eCaptainName" class="form-input" required>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Телефон <span class="req">*</span></label>
+            <input type="tel" id="eCaptainPhone" class="form-input" required>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label">Кол-во игроков <span class="req">*</span></label>
+            <input type="number" id="ePlayersCount" class="form-input" min="1" max="30" required>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Статус</label>
+            <select id="eStatus" class="form-input">
+              <option value="confirmed">✅ Подтверждена</option>
+              <option value="waitlist">⏳ Лист ожидания</option>
+              <option value="cancelled">❌ Отменена</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Примечание</label>
+          <input type="text" id="eNotes" class="form-input">
+        </div>
+        <div id="editModalError" class="modal-error" style="display: none;"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn-cancel" onclick="closeEditBookingModal()">Отмена</button>
+          <button type="submit" id="eSubmitBtn" class="btn-submit">💾 Сохранить изменения</button>
         </div>
       </form>
     </div>

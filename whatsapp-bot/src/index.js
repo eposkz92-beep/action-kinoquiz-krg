@@ -41,7 +41,7 @@ import { exportBookingsToGoogleSheets } from './db/exportSheets.js';
 import { getActiveGames } from './games/gameLoader.js';
 import { getGamesArchive } from './games/gamesArchive.js';
 import { handleIncomingMessage, FSM_STATES } from './dialog/fsm.js';
-import { sendBookingAlert, sendBroadcastLaunchAlert, sendTelegramMessage } from './telegram/notifier.js';
+import { sendBookingAlert, sendBroadcastLaunchAlert, sendTelegramMessage, sendTelegramDocument } from './telegram/notifier.js';
 import { startTelegramPoller } from './telegram/botPoller.js';
 import {
   createBroadcaster,
@@ -51,7 +51,7 @@ import {
   handleOptIn,
   phoneToJid
 } from './broadcast/broadcaster.js';
-import { initGameDayScheduler } from './broadcast/scheduler.js';
+import { initGameDayScheduler, parseRsvpReply, buildPreGameSummary } from './broadcast/scheduler.js';
 import {
   executeManualBroadcast,
   prepareBroadcastTemplate,
@@ -151,6 +151,58 @@ let isConnected = false;
 let botPhone = null;
 let currentSock = null;
 let scheduler = null;
+let waEverConnected = false;
+let waDisconnectTimer = null;
+let waDisconnectAlertSent = false;
+
+async function sendPreGameBriefToTelegram(forceDate = new Date()) {
+  if (!config.telegram?.enabled) return { ok: false, error: 'Telegram disabled' };
+  const activeGames = getActiveGames();
+  const summary = buildPreGameSummary({ db, activeGames, config, date: forceDate });
+  if (!summary) return { ok: false, error: 'No active game found' };
+  const msgRes = await sendTelegramMessage(summary.html);
+  try {
+    const xlsxBuf = exportBookingsToXlsxBuffer(db, { pricePerPlayer: config.quiz?.pricePerPlayer || 3000 });
+    const stamp = new Date().toISOString().slice(0, 10);
+    await sendTelegramDocument(
+      xlsxBuf,
+      `kinoquiz_evening_${stamp}.xlsx`,
+      `📊 Список команд на вечер (${summary.game.title})`,
+      null,
+      { mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }
+    );
+  } catch (e) {
+    logger.warn({ err: e.message }, 'Failed attaching evening XLSX to pre-game brief');
+  }
+  return { ok: Boolean(msgRes?.success), summary };
+}
+
+async function sendDatabaseBackupToTelegram(reason = 'scheduled') {
+  if (!config.telegram?.enabled) return { ok: false, error: 'Telegram disabled' };
+  const stamp = new Date().toISOString().slice(0, 10);
+  try {
+    try {
+      db.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {}
+    const dbFile = path.resolve(config.dbPath);
+    if (fs.existsSync(dbFile)) {
+      const dbBuf = fs.readFileSync(dbFile);
+      const total = db.bookings.count();
+      const res = await sendTelegramDocument(
+        dbBuf,
+        `kinoquiz-backup-${stamp}.db`,
+        `💾 <b>Резервная копия базы SQLite</b> (${reason})\n📋 Броней в базе: <b>${total}</b>`,
+        null,
+        { mimeType: 'application/x-sqlite3' }
+      );
+      return { ok: Boolean(res?.success), error: res?.error };
+    }
+    return { ok: false, error: 'Database file not found on disk' };
+  } catch (err) {
+    logger.warn({ err: err.message }, 'SQLite backup to Telegram failed');
+    return { ok: false, error: err.message };
+  }
+}
 
 // Initialize persistent Broadcaster with dynamic socket routing
 const broadcaster = createBroadcaster({
@@ -749,6 +801,19 @@ async function handleWebRequest(req, res) {
         return;
       }
 
+      // Determine if the target game is already at full venue capacity -> honest waitlist
+      const venueCapacity = Number(config.quiz?.venueCapacity) || 60;
+      const capList = computeGamesCapacity(getActiveGames(), db.bookings.list({ limit: 1000 }) || [], venueCapacity);
+      const matchedCap = capList.find((c) => {
+        const ct = String(c.title || '').toLowerCase();
+        const ft = finalGameTitle.toLowerCase();
+        return ct && ft && (ct.includes(ft) || ft.includes(ct));
+      });
+      const isWaitlist = Boolean(matchedCap && matchedCap.seatsLeft <= 0);
+      if (isWaitlist && !notes.includes('ЛИСТ ОЖИДАНИЯ')) {
+        notes = ('[ЛИСТ ОЖИДАНИЯ] ' + notes).trim();
+      }
+
       // 1. Create booking in DB (atomic transaction upserts team + contact)
       const booking = db.bookings.create({
         teamName: isNoTeam ? 'Ищу команду' : teamName,
@@ -758,7 +823,7 @@ async function handleWebRequest(req, res) {
         gameTitle: finalGameTitle,
         gameDate: gameDate,
         source: 'website',
-        status: 'confirmed',
+        status: isWaitlist ? 'waitlist' : 'confirmed',
         notes
       });
 
@@ -784,7 +849,18 @@ async function handleWebRequest(req, res) {
           if (captainJid) {
             const greetingName = captainName ? `, ${captainName}` : '';
             const datePart = booking.game_date ? ` (${booking.game_date})` : '';
-            const confirmationText = isNoTeam
+            const confirmationText = isWaitlist
+              ? [
+                  `⏳ *Здравствуйте${greetingName}!*`,
+                  '',
+                  `Зал на *«${booking.game_title}»* сейчас заполнен, но мы записали вашу заявку в *лист ожидания*!`,
+                  '',
+                  `👥 *Команда:* «${booking.team_name}» (${booking.players_count} чел.)`,
+                  `📅 *Игра:* ${booking.game_title}${datePart}`,
+                  '',
+                  `Как только освободится стол — организаторы сразу напишут вам в этот чат. 🎬`
+                ].join('\n')
+              : isNoTeam
               ? [
                   `🎉 *Здравствуйте${greetingName}!*`,
                   '',
@@ -830,7 +906,7 @@ async function handleWebRequest(req, res) {
       // 4. Send Telegram alert to organizers
       let telegramResult = null;
       try {
-        telegramResult = await sendBookingAlert(booking, null, { isWebBooking: true });
+        telegramResult = await sendBookingAlert(booking, null, { isWebBooking: true, isWaitlist });
         logger.info({ telegramResult, bookingId: booking.id }, 'Telegram alert dispatched for website booking');
       } catch (tgErr) {
         logger.warn({ tgErr: tgErr.message }, 'Telegram alert failed in /api/public/book');
@@ -839,10 +915,13 @@ async function handleWebRequest(req, res) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         ok: true,
-        message: 'Бронь успешно создана и сохранена в базу!',
+        waitlist: isWaitlist,
+        message: isWaitlist
+          ? 'Зал заполнен — вы добавлены в лист ожидания!'
+          : 'Бронь успешно создана и сохранена в базу!',
         booking,
         waSent,
-        telegramSent: Boolean(telegramResult)
+        telegramSent: Boolean(telegramResult?.success)
       }));
     } catch (err) {
       const status = err.statusCode || 500;
@@ -927,6 +1006,40 @@ async function handleWebRequest(req, res) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'Booking not found' }));
     }
+    return;
+  }
+
+  if (url.pathname === '/api/bookings/update' && req.method === 'POST') {
+    try {
+      const payload = await readJsonBody(req, 16384);
+      const id = payload.id || url.searchParams.get('id');
+      const updated = db.bookings.update(id, payload);
+      if (!updated) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Booking not found' }));
+        return;
+      }
+      logger.info({ bookingId: updated.id }, 'Booking updated via dashboard');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, booking: updated }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
+    return;
+  }
+
+  if (url.pathname === '/api/ops/backup' && req.method === 'POST') {
+    const result = await sendDatabaseBackupToTelegram('manual');
+    res.writeHead(result.ok ? 200 : 500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(result));
+    return;
+  }
+
+  if (url.pathname === '/api/ops/summary' && req.method === 'POST') {
+    const result = await sendPreGameBriefToTelegram(new Date());
+    res.writeHead(result.ok ? 200 : 500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: result.ok, error: result.error }));
     return;
   }
 
@@ -1053,7 +1166,24 @@ webServer.listen(config.qrPort, host, () => {
       logger.info('Scheduled 4-hour periodic git sync triggered...');
       syncRepositoryGames();
     }, { timezone: config.timezone });
-    logger.info('Automated game sync cron jobs initialized (nightly 00:30 + 4-hour interval)');
+
+    // Tuesday 17:00 pre-game summary + Excel to organizers Telegram chat
+    cron.schedule('0 17 * * 2', () => {
+      logger.info('Scheduled Tuesday 17:00 pre-game summary triggered...');
+      sendPreGameBriefToTelegram(new Date()).catch((e) => logger.warn({ e: e.message }, 'Pre-game brief error'));
+    }, { timezone: config.timezone });
+
+    // SQLite backup to Telegram every Wednesday 01:00 (after game) and Sunday 03:00
+    cron.schedule('0 1 * * 3', () => {
+      logger.info('Scheduled post-game SQLite backup triggered...');
+      sendDatabaseBackupToTelegram('после игры').catch(() => {});
+    }, { timezone: config.timezone });
+    cron.schedule('0 3 * * 0', () => {
+      logger.info('Scheduled weekly SQLite backup triggered...');
+      sendDatabaseBackupToTelegram('еженедельный').catch(() => {});
+    }, { timezone: config.timezone });
+
+    logger.info('Automated game sync, Tuesday 17:00 brief, and SQLite Telegram backup cron jobs initialized');
   } catch (cronErr) {
     logger.warn({ cronErr }, 'Failed to schedule automatic git sync cron');
   }
@@ -1144,6 +1274,11 @@ async function startBot() {
       }
 
       if (isLoggedOut) {
+        if (waDisconnectTimer) { clearTimeout(waDisconnectTimer); waDisconnectTimer = null; }
+        waDisconnectAlertSent = true;
+        if (config.telegram?.enabled) {
+          sendTelegramMessage('⚠️ <b>Сессия WhatsApp разлогинена!</b>\n\nНужно заново отсканировать QR-код в админке или командой /qr.').catch(() => {});
+        }
         logger.warn('WhatsApp session was logged out by user. Clearing auth directory to generate a fresh QR code...');
         try {
           if (fs.existsSync(authDir)) {
@@ -1158,17 +1293,31 @@ async function startBot() {
         logger.info('Starting fresh bot session in 2 seconds...');
         setTimeout(() => startBot(), 2000);
       } else if (shouldReconnect) {
+        if (waEverConnected && !waDisconnectTimer && !waDisconnectAlertSent && config.telegram?.enabled) {
+          waDisconnectTimer = setTimeout(() => {
+            waDisconnectTimer = null;
+            if (!isConnected && !waDisconnectAlertSent) {
+              waDisconnectAlertSent = true;
+              sendTelegramMessage('🔴 <b>WhatsApp отключён уже более 10 минут!</b>\n\nБот не смог переподключиться сам — проверьте админку или запросите /qr.').catch(() => {});
+            }
+          }, 10 * 60 * 1000);
+        }
         logger.info('Reconnecting to WhatsApp in 3 seconds...');
         setTimeout(() => startBot(), 3000);
       }
     } else if (connection === 'open') {
+      const wasDownAlert = waDisconnectAlertSent;
       isConnected = true;
+      waEverConnected = true;
+      waDisconnectAlertSent = false;
+      if (waDisconnectTimer) { clearTimeout(waDisconnectTimer); waDisconnectTimer = null; }
       currentQrCode = null;
       botPhone = sock.user?.id?.split(':')[0]?.split('@')[0] || '';
       logger.info(`🎉 ACTION Kinoquiz WhatsApp Bot connected! Account: +${botPhone}`);
 
       if (config.telegram?.enabled) {
-        sendTelegramMessage(`🎉 <b>WhatsApp успешно подключен!</b>\n\n📱 Номер: <b>+${botPhone}</b>\n🤖 Бот готов принимать бронирования команд и делать рассылки!`).catch(() => {});
+        const prefix = wasDownAlert ? '🟢 <b>Связь WhatsApp восстановлена!</b>' : '🎉 <b>WhatsApp успешно подключен!</b>';
+        sendTelegramMessage(`${prefix}\n\n📱 Номер: <b>+${botPhone}</b>\n🤖 Бот готов принимать бронирования команд и делать рассылки!`).catch(() => {});
       }
     }
   });
@@ -1219,6 +1368,40 @@ async function startBot() {
           const optInRes = handleOptIn({ phone: remoteJid, db });
           await sock.sendMessage(remoteJid, { text: optInRes.replyText });
           continue;
+        }
+
+        // 1.5 Quick Tuesday RSVP (+/-) handler when user is IDLE and has an active booking
+        try {
+          const currentSession = db.sessions.get(remoteJid);
+          const isIdle = !currentSession || currentSession.state === FSM_STATES.IDLE;
+          if (isIdle) {
+            const activeBooking = db.bookings.findLatestActiveByPhone(senderPhone);
+            if (activeBooking && activeBooking.status === 'confirmed') {
+              const hadReminder = db.broadcastLogs.hasRecentCampaign(senderPhone, 'game_day_reminder_tuesday', 24);
+              const rsvpDecision = parseRsvpReply(text, { allowLoose: hadReminder });
+              if (rsvpDecision === 'yes') {
+                db.bookings.update(activeBooking.id, { rsvp_status: 'yes' });
+                await sock.sendMessage(remoteJid, {
+                  text: `✅ Отлично! Участие команды *«${activeBooking.team_name}»* (${activeBooking.players_count} чел.) подтверждено. Ждём вас к 19:30 в баре «То Место»! 🎬`
+                });
+                if (config.telegram?.enabled) {
+                  sendTelegramMessage(`✅ <b>Явка подтверждена (+)</b>\n👥 Команда: <b>«${escapeHtml(activeBooking.team_name)}»</b> (${activeBooking.players_count} чел.)\n🎬 Игра: ${escapeHtml(activeBooking.game_title)}`).catch(() => {});
+                }
+                continue;
+              } else if (rsvpDecision === 'no') {
+                db.bookings.update(activeBooking.id, { rsvp_status: 'no', status: 'cancelled' });
+                await sock.sendMessage(remoteJid, {
+                  text: `Поняли, бронь команды *«${activeBooking.team_name}»* отменена. Спасибо, что предупредили! Будем ждать вас на следующих играх 🎬`
+                });
+                if (config.telegram?.enabled) {
+                  sendTelegramMessage(`⚠️ <b>Команда отменила бронь (-)</b>\n👥 Команда: <b>«${escapeHtml(activeBooking.team_name)}»</b> (освободилось <b>${activeBooking.players_count} мест</b>)\n🎬 Игра: ${escapeHtml(activeBooking.game_title)}`).catch(() => {});
+                }
+                continue;
+              }
+            }
+          }
+        } catch (rsvpErr) {
+          logger.warn({ err: rsvpErr.message }, 'RSVP handler check failed');
         }
 
         // 2. Process message through FSM / Web Booking Parser

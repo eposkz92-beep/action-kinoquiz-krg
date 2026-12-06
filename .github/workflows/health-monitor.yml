@@ -1,0 +1,54 @@
+name: Health Monitor (Bot VM)
+
+on:
+  schedule:
+    # Check every 30 minutes
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+jobs:
+  check-health:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Bot API Health Endpoint
+        id: ping
+        env:
+          BOT_API_URL: ${{ vars.BOT_API_URL || 'https://136-71-1-182.sslip.io' }}
+        run: |
+          URL="${BOT_API_URL%/}/api/health"
+          OK=0
+          for i in 1 2; do
+            HTTP_CODE=$(curl -sk -o /tmp/health.txt -w "%{http_code}" --max-time 10 "$URL" || echo "000")
+            if [ "$HTTP_CODE" = "200" ] && grep -q '"ok":true' /tmp/health.txt; then
+              echo "Healthy (attempt $i): $(cat /tmp/health.txt)"
+              OK=1
+              break
+            fi
+            echo "Attempt $i failed (HTTP $HTTP_CODE), retrying in 5s..."
+            sleep 5
+          done
+          if [ "$OK" != "1" ]; then
+            echo "status=down" >> "$GITHUB_OUTPUT"
+            echo "code=$HTTP_CODE" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=up" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Alert Telegram on Downtime
+        if: steps.ping.outputs.status == 'down'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BOT_API_URL: ${{ vars.BOT_API_URL || 'https://136-71-1-182.sslip.io' }}
+          HTTP_CODE: ${{ steps.ping.outputs.code }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            MSG="🚨 <b>СЕРВЕР ACTION КИНОКВИЗ НЕ ОТВЕЧАЕТ!</b>%0A%0AURL: ${BOT_API_URL}/api/health%0AКод ответа: <code>${HTTP_CODE}</code>%0AПроверьте VM в Google Cloud Console."
+            curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              -d "chat_id=${TELEGRAM_CHAT_ID}" \
+              -d "parse_mode=HTML" \
+              -d "text=${MSG}" || true
+          else
+            echo "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID secrets not set; skipping Telegram alert."
+          fi
+          exit 1

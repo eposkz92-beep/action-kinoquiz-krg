@@ -378,6 +378,9 @@ footer{padding:64px 20px 32px;background:#050408;border-top:1px solid rgba(245,1
 .success-details b{color:var(--ink)}
 .cal-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:0 0 14px}
 .cal-btn{padding:11px 12px;font-size:11px;letter-spacing:0.08em;gap:7px}
+.wa-invite-btn{border-color:rgba(52,211,153,0.45);color:var(--emerald);margin-bottom:12px;padding:12px 16px;font-size:12px;letter-spacing:0.08em}
+.wa-invite-btn:hover{background:rgba(52,211,153,0.12);border-color:var(--emerald);color:#fff}
+.mob-sticky-cta{display:none}
 @media(max-width:520px){.cal-actions{grid-template-columns:1fr}}
 
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms!important;transition-duration:0.01ms!important;scroll-behavior:auto!important}}
@@ -421,6 +424,13 @@ footer{padding:64px 20px 32px;background:#050408;border-top:1px solid rgba(245,1
   .table-box{padding:16px}
   .rank-table th,.rank-table td{padding:10px 6px;font-size:13px}
   .modal-box{padding:24px}
+  body{padding-bottom:76px}
+  .mob-sticky-cta{display:flex;align-items:center;justify-content:space-between;gap:12px;position:fixed;left:0;right:0;bottom:0;z-index:45;background:rgba(8,7,13,0.95);backdrop-filter:blur(12px);border-top:1px solid var(--gold-border);padding:10px 14px max(10px,env(safe-area-inset-bottom));box-shadow:0 -12px 32px rgba(0,0,0,0.65);transform:translateY(110%);transition:transform .25s ease}
+  .mob-sticky-cta.visible{transform:translateY(0)}
+  .mob-sticky-meta{min-width:0;display:flex;flex-direction:column;gap:2px}
+  .mob-sticky-date{font-size:11px;font-weight:800;letter-spacing:0.1em;text-transform:uppercase;color:var(--gold);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mob-sticky-sub{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mob-sticky-cta .btn{padding:11px 16px;font-size:11px;letter-spacing:0.1em;flex-shrink:0}
 }
 </style>
 </head>
@@ -1111,7 +1121,7 @@ footer{padding:64px 20px 32px;background:#050408;border-top:1px solid rgba(245,1
     <!-- Step 2: Instant Success Confirmation -->
     <div id="regSuccessContainer" class="success-box">
       <svg class="success-icon" width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>
-      <h2 style="color:var(--gold)">Стол забронирован!</h2>
+      <h2 id="successTitle" style="color:var(--gold)">Стол забронирован!</h2>
       <p id="successDesc" style="color:var(--ink);font-size:15px;line-height:1.6;margin:0 0 18px">
         Команда успешно записана! Подтверждение отправлено вам в WhatsApp.
       </p>
@@ -1130,9 +1140,22 @@ footer{padding:64px 20px 32px;background:#050408;border-top:1px solid rgba(245,1
           В календарь (.ics)
         </button>
       </div>
+      <a class="btn outline full wa-invite-btn" id="waInviteBtn" href="#" target="_blank" rel="noopener" style="display:none">
+        <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+        Позвать друзей в команду (WhatsApp)
+      </a>
       <button class="btn full" type="button" onclick="closeModal()">Отлично, ждём игру!</button>
     </div>
   </div>
+</div>
+
+<!-- Mobile Sticky Bottom CTA -->
+<div class="mob-sticky-cta" id="mobStickyCta" aria-label="Быстрая запись на ближайшую игру">
+  <div class="mob-sticky-meta">
+    <span class="mob-sticky-date" id="mobStickyDate">Ближайшая игра · ВТ 19:30</span>
+    <span class="mob-sticky-sub" id="mobStickySub">Бар «То Место» · 3 000 ₸</span>
+  </div>
+  <button class="btn" id="mobStickyBtn" type="button">Забронировать</button>
 </div>
 
 <script>
@@ -1219,12 +1242,75 @@ async function loadLiveSeats() {
           poster.insertBefore(holder, heroBtn);
         }
         holder.innerHTML = `<span style="font-size:12px;color:var(--muted)">Места в зале</span><span class="seats-pill ${badge.cls}">${escapeHtml(badge.text)}</span>`;
+        const stickySub = document.getElementById('mobStickySub');
+        if (stickySub) stickySub.textContent = `${badge.text} · 3 000 ₸`;
       }
     }
   } catch (e) {
     // Silent fallback: static "Открыта запись" remains intact if API is unreachable
   }
 }
+
+function setupShareInviteButton({ gameTitle, gameDate, team, noTeam }) {
+  const btn = document.getElementById('waInviteBtn');
+  if (!btn) return;
+  const siteUrl = window.location.origin && window.location.origin.startsWith('http')
+    ? window.location.origin + '/'
+    : 'https://action-kinoquiz-krg.web.app/';
+  const inviteText = noTeam
+    ? [
+        `🎬 Иду на ACTION Киноквиз — ${gameTitle}!`,
+        `📅 ${gameDate}`,
+        `📍 Караоке-бар «То Место» (пр. Нуркена Абдирова, 5)`,
+        `💰 3 000 ₸ с игрока`,
+        '',
+        `Пошли со мной? Запись тут 👇`,
+        siteUrl
+      ].join('\n')
+    : [
+        `🎬 Я записал нашу команду «${team}» на ACTION Киноквиз — ${gameTitle}!`,
+        `📅 ${gameDate}`,
+        `📍 Караоке-бар «То Место» (пр. Нуркена Абдирова, 5)`,
+        `💰 3 000 ₸ с игрока`,
+        '',
+        `Кто со мной в состав? Подробности тут 👇`,
+        siteUrl
+      ].join('\n');
+  btn.href = `https://wa.me/?text=${encodeURIComponent(inviteText)}`;
+  btn.style.display = 'inline-flex';
+  btn.onclick = () => {
+    if (typeof ym === 'function') ym(114300249, 'reachGoal', 'share_whatsapp_invite');
+  };
+}
+
+// Initialize mobile sticky bottom CTA synced from the hero premiere card
+(function initMobileStickyCta() {
+  const bar = document.getElementById('mobStickyCta');
+  const hero = document.querySelector('.hero');
+  const btn = document.getElementById('mobStickyBtn');
+  if (!bar || !hero || !btn) return;
+
+  const heroBtn = document.querySelector('.poster button[data-game]');
+  const heroDate = document.querySelector('.poster-head span:last-child')?.textContent?.trim();
+  const dateEl = document.getElementById('mobStickyDate');
+  if (dateEl && heroDate) dateEl.textContent = heroDate;
+
+  btn.addEventListener('click', () => openModal(heroBtn?.dataset.game || ''));
+
+  let heroVisible = true;
+  function syncBarVisibility() {
+    const modalOpen = modal.classList.contains('show');
+    bar.classList.toggle('visible', !heroVisible && !modalOpen);
+  }
+  if ('IntersectionObserver' in window) {
+    new IntersectionObserver((entries) => {
+      heroVisible = entries[0]?.isIntersecting ?? true;
+      syncBarVisibility();
+    }, { threshold: 0.15 }).observe(hero);
+  }
+  const origObserver = new MutationObserver(syncBarVisibility);
+  origObserver.observe(modal, { attributes: true, attributeFilter: ['class'] });
+})();
 
 // Calendar export (.ics + Google Calendar) with fixed UTC+5 (Asia/Almaty) math
 const RU_MONTH_MAP = {
@@ -1697,9 +1783,16 @@ document.getElementById('regForm').addEventListener('submit', async e => {
       const successContainer = document.getElementById('regSuccessContainer');
       successContainer.style.display = 'block';
 
+      const titleEl = document.getElementById('successTitle');
+      if (titleEl) {
+        titleEl.textContent = data.waitlist ? 'Вы в листе ожидания!' : 'Стол забронирован!';
+      }
+
       const descEl = document.getElementById('successDesc');
       if (descEl) {
-        if (noTeam) {
+        if (data.waitlist) {
+          descEl.innerHTML = `Зал на «<b>${escapeHtml(cleanGameTitle)}</b>» (${escapeHtml(gameDate)}) сейчас полностью заполнен, но мы записали команду «<b>${escapeHtml(team)}</b>» в <b>лист ожидания</b>.<br><br>Как только освободится стол — организаторы сразу напишут на <b>${escapeHtml(phone)}</b> в WhatsApp.`;
+        } else if (noTeam) {
           descEl.innerHTML = `Заявка для игрока <b>${escapeHtml(captain)}</b> (ищет команду) успешно принята на «<b>${escapeHtml(cleanGameTitle)}</b>»!<br><b>Дата проведения:</b> ${escapeHtml(gameDate)}<br><br>Организаторы подберут вам отличную команду перед игрой!<br>Мы отправили подтверждение на ваш номер <b>${escapeHtml(phone)}</b> в WhatsApp.`;
         } else {
           descEl.innerHTML = `Команда «<b>${escapeHtml(team)}</b>» (${escapeHtml(players)} чел., капитан <b>${escapeHtml(captain)}</b>) записана на «<b>${escapeHtml(cleanGameTitle)}</b>»!<br><b>Дата проведения:</b> ${escapeHtml(gameDate)}<br><br>Мы отправили подтверждение на ваш номер <b>${escapeHtml(phone)}</b> в WhatsApp.`;
@@ -1711,6 +1804,12 @@ document.getElementById('regForm').addEventListener('submit', async e => {
         gameDate,
         team,
         players,
+        noTeam
+      });
+      setupShareInviteButton({
+        gameTitle: cleanGameTitle,
+        gameDate,
+        team,
         noTeam
       });
       loadLiveSeats();

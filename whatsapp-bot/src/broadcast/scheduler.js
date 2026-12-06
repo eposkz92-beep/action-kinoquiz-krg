@@ -13,6 +13,7 @@
  */
 import { normalizePhone } from '../db/database.js';
 import { phoneToJid } from './broadcaster.js';
+import { escapeHtml, cleanPhoneForWa } from '../telegram/notifier.js';
 
 const RU_MONTHS = [
   'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
@@ -20,11 +21,108 @@ const RU_MONTHS = [
 ];
 
 /**
- * Standard game-day reminder message template.
+ * Standard game-day reminder message template with quick RSVP (+/-).
  */
 export const DEFAULT_REMINDER_TEMPLATE =
   'Привет, {{captain}}! Напоминаем, что сегодня в {{time}} состоится киноквиз «{{game}}». ' +
-  'Ждём команду «{{team}}» в баре «То Место» (пр. Нуркена Абдирова, 5). До встречи! 🎬';
+  'Ждём команду «{{team}}» в баре «То Место» (пр. Нуркена Абдирова, 5). До встречи! 🎬\n\n' +
+  'Подтвердите, пожалуйста, участие: ответьте *+* если будете, или *-* если планы изменились.';
+
+/**
+ * Parses a short WhatsApp RSVP reply to a Tuesday game-day reminder.
+ * Strict mode matches unambiguous +/- and attendance phrases; loose mode also accepts "да/нет/ок"
+ * when a game-day reminder was recently sent.
+ * @param {string} text
+ * @param {{ allowLoose?: boolean }} [options]
+ * @returns {'yes'|'no'|null}
+ */
+export function parseRsvpReply(text, { allowLoose = false } = {}) {
+  const clean = String(text || '').trim().toLowerCase().replace(/[.!,?]+$/g, '').trim();
+  if (!clean || clean.length > 24) return null;
+
+  const strictYes = new Set(['+', '++', 'будем', 'мы будем', 'идем', 'идём', 'придем', 'придём', 'подтверждаю', 'подтверждаем']);
+  const strictNo = new Set(['-', '--', 'не придем', 'не придём', 'не будем', 'не сможем', 'отменяем']);
+  if (strictYes.has(clean)) return 'yes';
+  if (strictNo.has(clean)) return 'no';
+
+  if (allowLoose) {
+    const looseYes = new Set(['да', 'ок', 'ok', 'окей', 'хорошо', 'конечно', 'ага']);
+    const looseNo = new Set(['нет', 'отмена', 'пас']);
+    if (looseYes.has(clean)) return 'yes';
+    if (looseNo.has(clean)) return 'no';
+  }
+  return null;
+}
+
+/**
+ * Builds the Tuesday 17:00 organizer pre-game summary HTML for Telegram.
+ */
+export function buildPreGameSummary({ db, activeGames = [], config = {}, date = new Date() }) {
+  const tz = config.timezone || 'Asia/Almaty';
+  const venueCapacity = Number(config.quiz?.venueCapacity) || 60;
+  const dateInfo = getAlmatyDateInfo(date, tz);
+  const game = findTonightGame(activeGames, dateInfo);
+  if (!game) return null;
+
+  const allBookings = db.bookings.list({ limit: 1000 }) || [];
+  const targetLower = String(game.title || '').toLowerCase().trim();
+  const gameBookings = allBookings.filter((b) => {
+    const bt = String(b.game_title || '').toLowerCase().trim();
+    return bt && targetLower && (bt.includes(targetLower) || targetLower.includes(bt));
+  });
+
+  const confirmed = gameBookings.filter((b) => !b.status || b.status === 'confirmed');
+  const waitlist = gameBookings.filter((b) => b.status === 'waitlist');
+  const cancelled = gameBookings.filter((b) => b.status === 'cancelled');
+
+  const totalPlayers = confirmed.reduce((s, b) => s + (Number(b.players_count) || 0), 0);
+  const seatsLeft = Math.max(0, venueCapacity - totalPlayers);
+  const rsvpYes = confirmed.filter((b) => b.rsvp_status === 'yes').length;
+  const rsvpPending = confirmed.filter((b) => !b.rsvp_status || b.rsvp_status === 'pending').length;
+  const soloPlayers = confirmed.filter((b) =>
+    (b.notes && b.notes.includes('ИЩЕТ КОМАНДУ')) ||
+    String(b.team_name || '').toLowerCase().includes('ищу команду')
+  );
+
+  const lines = [
+    `🎬 <b>СВОДКА ПЕРЕД ИГРОЙ (17:00)</b>`,
+    '',
+    `🎯 <b>Игра:</b> ${escapeHtml(game.title)}`,
+    `📅 <b>Дата:</b> ${escapeHtml(game.dateStr || dateInfo.dateStrRu)} в ${escapeHtml(game.timeStr || '19:30')}`,
+    '',
+    `👥 <b>Команд:</b> ${confirmed.length} (игроков: <b>${totalPlayers}</b> / ${venueCapacity})`,
+    `🪑 <b>Свободно мест:</b> ${seatsLeft > 0 ? `<b>${seatsLeft}</b>` : '<b>0 (полный зал!)</b>'}`,
+    `📋 <b>Явка по напоминанию:</b> ✅ ${rsvpYes} подтв. | ⏳ ${rsvpPending} ждут | ❌ ${cancelled.length} отм.`
+  ];
+
+  if (soloPlayers.length > 0) {
+    lines.push('', `🙋‍♂️ <b>Игроки без команды (${soloPlayers.length}) — нужно рассадить:</b>`);
+    for (const sp of soloPlayers) {
+      const wa = cleanPhoneForWa(sp.captain_phone);
+      const link = wa ? `<a href="https://wa.me/${wa}">${escapeHtml(sp.captain_phone)}</a>` : escapeHtml(sp.captain_phone);
+      lines.push(`• <b>${escapeHtml(sp.captain_name)}</b> — ${link}`);
+    }
+  }
+
+  if (waitlist.length > 0) {
+    lines.push('', `⏳ <b>Лист ожидания (${waitlist.length}):</b>`);
+    for (const w of waitlist) {
+      lines.push(`• «${escapeHtml(w.team_name)}» (${w.players_count} чел., ${escapeHtml(w.captain_name)})`);
+    }
+  }
+
+  lines.push('', '📊 Актуальный Excel-файл со списком всех команд прикреплён ниже.');
+
+  return {
+    game,
+    html: lines.join('\n'),
+    confirmedCount: confirmed.length,
+    totalPlayers,
+    seatsLeft,
+    soloPlayersCount: soloPlayers.length,
+    waitlistCount: waitlist.length
+  };
+}
 
 /**
  * Calculates calendar details in the Karaganda/Almaty timezone (Asia/Almaty, UTC+5).
@@ -310,5 +408,7 @@ export default {
   getAlmatyDateInfo,
   findTonightGame,
   getTonightBookings,
+  parseRsvpReply,
+  buildPreGameSummary,
   DEFAULT_REMINDER_TEMPLATE
 };
