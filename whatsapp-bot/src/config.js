@@ -2,11 +2,12 @@ import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-dotenv.config();
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const botRootDir = path.resolve(__dirname, '..');
+
+// Load .env from whatsapp-bot/ regardless of pm2/systemd working directory.
+dotenv.config({ path: path.join(botRootDir, '.env') });
 
 /**
  * Safely parses integer with fallback default
