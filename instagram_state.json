@@ -1,8 +1,15 @@
 {
   "version": 2,
   "profile": "action_kinoquiz_krg",
-  "last_sync_utc": "2026-11-30T15:52:00+00:00",
+  "last_sync_utc": "2026-12-05T19:15:00+00:00",
   "processed_posts": {
+    "DggXTj9q_4R": {
+      "type": "ANNOUNCEMENT",
+      "date_utc": "2026-12-04T01:29:55+00:00",
+      "title": "Сезон 02 · Эпизод 06",
+      "date_str": "08 декабря",
+      "image_path": "assets/images/art-dec08-s02e06.jpg"
+    },
     "DgXfG0LR4gs": {
       "type": "SCHEDULE_SUMMARY",
       "date_utc": "2026-11-30T12:00:00+00:00",

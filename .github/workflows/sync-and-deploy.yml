@@ -57,6 +57,12 @@ jobs:
 
       - name: Sync WhatsApp Bot VM
         if: always()
+        env:
+          BOT_API_SECRET: ${{ secrets.BOT_API_SECRET }}
         run: |
-          curl -fsS -X POST "http://136.71.1.182/api/sync-games" \
-            -H "Authorization: Bearer kinoquiz2026" || true
+          if [ -n "$BOT_API_SECRET" ]; then
+            curl -fsS -X POST "http://136.71.1.182/api/sync-games" \
+              -H "Authorization: Bearer $BOT_API_SECRET" || true
+          else
+            echo "BOT_API_SECRET is not set; skipping VM sync."
+          fi

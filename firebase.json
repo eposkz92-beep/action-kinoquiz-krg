@@ -8,6 +8,8 @@
       "**/.*",
       "whatsapp-bot/**",
       "scripts/**",
+      "instagram_state.json",
+      "requirements.txt",
       "*.py",
       "*.md"
     ],

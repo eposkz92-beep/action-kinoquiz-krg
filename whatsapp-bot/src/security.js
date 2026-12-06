@@ -3,17 +3,40 @@
  * Security middleware, authentication, and brute-force protection for Kinoquiz Admin Web Server.
  */
 
+import crypto from 'node:crypto';
+
+function isPrivateProxyIp(ip) {
+  if (!ip) return false;
+  const clean = String(ip).replace(/^::ffff:/, '');
+  return (
+    clean === '127.0.0.1' ||
+    clean === '::1' ||
+    clean.startsWith('10.') ||
+    clean.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(clean)
+  );
+}
+
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 /**
- * Extracts client IP from request headers or socket.
+ * Extracts client IP from socket, trusting X-Forwarded-For only from a loopback/private proxy.
  * @param {import('node:http').IncomingMessage} req
  * @returns {string}
  */
 export function getClientIp(req) {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (forwarded) {
+  const remote = req.socket?.remoteAddress || '127.0.0.1';
+  const forwarded = req.headers?.['x-forwarded-for'];
+  if (forwarded && (process.env.TRUST_PROXY === 'true' || isPrivateProxyIp(remote))) {
     return String(forwarded).split(',')[0].trim();
   }
-  return req.socket?.remoteAddress || '127.0.0.1';
+  return remote;
 }
 
 /**
@@ -21,20 +44,36 @@ export function getClientIp(req) {
  *
  * @param {Object} options
  * @param {string} [options.adminUser='admin'] - Admin username
- * @param {string} [options.adminPassword='kinoquiz2026'] - Admin password
- * @param {string} [options.apiSecret='kinoquiz2026'] - API token for scripts/webhooks
+ * @param {string} [options.adminPassword=''] - Admin password (required; empty fails closed)
+ * @param {string} [options.apiSecret=''] - API token for scripts/webhooks (required; empty fails closed)
+ * @param {boolean} [options.allowQueryToken=false] - Allow ?token= query auth (disabled by default to avoid URL leaks)
  * @param {number} [options.maxFailedAttempts=5] - Maximum failed auth attempts before lock
  * @param {number} [options.lockoutDurationMs=900000] - Lockout duration (default 15 minutes)
  * @returns {Object} Security manager instance
  */
 export function createSecurityManager({
   adminUser = 'admin',
-  adminPassword = 'kinoquiz2026',
-  apiSecret = 'kinoquiz2026',
+  adminPassword = '',
+  apiSecret = '',
+  allowQueryToken = false,
   maxFailedAttempts = 5,
   lockoutDurationMs = 15 * 60 * 1000
 } = {}) {
   const failedAttempts = new Map();
+  const MAX_TRACKED_IPS = 2000;
+
+  function pruneFailedAttempts(now) {
+    for (const [ip, rec] of failedAttempts) {
+      if ((rec.lockUntil && now >= rec.lockUntil) || (now - rec.firstAttempt > lockoutDurationMs * 2)) {
+        failedAttempts.delete(ip);
+      }
+    }
+    while (failedAttempts.size >= MAX_TRACKED_IPS) {
+      const oldestKey = failedAttempts.keys().next().value;
+      if (oldestKey === undefined) break;
+      failedAttempts.delete(oldestKey);
+    }
+  }
 
   /**
    * Checks if an IP is currently locked out due to brute-force attempts.
@@ -60,6 +99,9 @@ export function createSecurityManager({
    */
   function recordFailure(ip) {
     const now = Date.now();
+    if (failedAttempts.size >= MAX_TRACKED_IPS / 2) {
+      pruneFailedAttempts(now);
+    }
     const record = failedAttempts.get(ip) || { count: 0, firstAttempt: now, lockUntil: 0 };
     record.count += 1;
     if (record.count >= maxFailedAttempts) {
@@ -97,24 +139,31 @@ export function createSecurityManager({
   }
 
   /**
-   * Verifies credentials from Basic Auth, Bearer token, or query parameters.
+   * Verifies credentials from Basic Auth, Bearer token, or (if explicitly enabled) query parameters.
+   * Fails closed if adminPassword and apiSecret are unset.
    * @param {import('node:http').IncomingMessage} req
    * @returns {boolean}
    */
   function authenticateRequest(req) {
+    if (!adminPassword && !apiSecret) {
+      return false;
+    }
+
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
-    // 1. Check query parameter token
-    const token = url.searchParams.get('token') || url.searchParams.get('key');
-    if (token && (token === apiSecret || token === adminPassword)) {
-      return true;
+    // 1. Optional query parameter token (disabled by default)
+    if (allowQueryToken) {
+      const token = url.searchParams.get('token') || url.searchParams.get('key');
+      if (token && (safeEqual(token, apiSecret) || safeEqual(token, adminPassword))) {
+        return true;
+      }
     }
 
     // 2. Check Authorization header
     const authHeader = req.headers['authorization'] || '';
     if (authHeader.startsWith('Bearer ')) {
       const bToken = authHeader.slice(7).trim();
-      if (bToken === apiSecret || bToken === adminPassword) {
+      if (safeEqual(bToken, apiSecret) || safeEqual(bToken, adminPassword)) {
         return true;
       }
     }
@@ -124,7 +173,7 @@ export function createSecurityManager({
         const decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf8');
         const [u, ...pParts] = decoded.split(':');
         const p = pParts.join(':');
-        if (u === adminUser && p === adminPassword) {
+        if (safeEqual(u, adminUser) && safeEqual(p, adminPassword)) {
           return true;
         }
       } catch (e) {}

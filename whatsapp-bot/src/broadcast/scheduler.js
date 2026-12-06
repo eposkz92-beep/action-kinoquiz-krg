@@ -82,13 +82,21 @@ export function findTonightGame(games = [], dateInfo) {
 
   const targetRu = (dateInfo?.dateStrRu || '').toLowerCase();
   const targetIso = (dateInfo?.isoDateStr || '').toLowerCase();
+  const ruMatchParts = targetRu.match(/^(\d{1,2})\s+([а-яё]+)$/i);
+  // Word/non-digit boundary prevents "8 декабря" from matching "18 декабря" or "28 декабря".
+  const targetRuRegex = ruMatchParts
+    ? new RegExp(`(?:^|\\D)0?${ruMatchParts[1]}\\s+${ruMatchParts[2]}`, 'i')
+    : null;
 
   // 1. Direct date match in dateStr or rawOptionValue
   for (const game of games) {
     const dStr = (game.dateStr || '').toLowerCase();
     const rawVal = (game.rawOptionValue || '').toLowerCase();
+    const ruMatched = targetRuRegex
+      ? (targetRuRegex.test(dStr) || targetRuRegex.test(rawVal))
+      : Boolean(targetRu && (dStr.includes(targetRu) || rawVal.includes(targetRu)));
     if (
-      (targetRu && (dStr.includes(targetRu) || rawVal.includes(targetRu))) ||
+      ruMatched ||
       (targetIso && (dStr.includes(targetIso) || rawVal.includes(targetIso)))
     ) {
       return game;

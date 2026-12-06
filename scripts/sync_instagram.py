@@ -157,8 +157,8 @@ def fetch_timeline_posts(L: instaloader.Instaloader, limit: int = DEFAULT_LIMIT)
     except Exception as exc:
         msg = str(exc).lower()
         if any(tok in msg for tok in ("429", "too many requests", "checkpoint", "401", "login")):
-            logger.warning("Instagram blocked/rate-limited page fetch: %s. Exiting cleanly (graceful no-op).", exc)
-            sys.exit(0)
+            logger.warning("Instagram blocked/rate-limited page fetch: %s. Falling back to local expiration check.", exc)
+            return []
         logger.error("Error fetching Instagram page data: %s", exc)
         return []
 
@@ -782,6 +782,98 @@ def merge_and_filter_announcements(
     return active
 
 
+def parse_existing_html_games(html_content: str, now_krg: datetime) -> List[Dict[str, Any]]:
+    """Extracts existing game cards from index.html so expired dates can be pruned even when Instagram blocks."""
+    m_block = re.search(r"<!-- AUTOSYNC:GAMES_START -->([\s\S]*?)<!-- AUTOSYNC:GAMES_END -->", html_content)
+    if not m_block:
+        return []
+
+    games: List[Dict[str, Any]] = []
+    for m_art in re.finditer(r'<article\s+class="game[^"]*"\s+data-category="([^"]*)"[^>]*>([\s\S]*?)</article>', m_block.group(1)):
+        category = m_art.group(1) or "season"
+        body = m_art.group(2)
+        m_top = re.search(r"<div class=\"game-top\"><strong>([^<]+)</strong>", body)
+        m_img = re.search(r'<img\s+src="([^"]+)"', body)
+        m_h3 = re.search(r"<h3>([^<]+)</h3>", body)
+        m_tag = re.search(r'<div class="game-meta-line">([^<]+)</div>', body)
+        m_desc = re.search(r'<p class="game-desc">([\s\S]*?)</p>', body)
+        m_btn = re.search(r'data-game="([^"]+)"', body)
+
+        top_text = html.unescape(m_top.group(1).strip()) if m_top else ""
+        title = html.unescape(m_h3.group(1).strip()) if m_h3 else ""
+        if not title:
+            continue
+
+        time_str = "19:30"
+        m_time = re.search(r"\d{1,2}:\d{2}", top_text)
+        if m_time:
+            time_str = m_time.group(0)
+
+        date_parts = parse_game_date_parts(top_text, now_krg=now_krg)
+        if not date_parts:
+            continue
+        y, mo, d = date_parts
+        dt_game = datetime(y, mo, d, tzinfo=KRG_TZ)
+        date_str = f"{d:02d} {MONTHS_RU[mo]}"
+        date_short = f"{d:02d}.{mo:02d}"
+        games.append({
+            "shortcode": "existing-html",
+            "source": "announcement",
+            "date_key": f"{y:04d}-{mo:02d}-{d:02d}",
+            "date_utc": dt_game.isoformat(),
+            "date_str": date_str,
+            "date_short": date_short,
+            "time_str": time_str,
+            "day_name": DAYS_RU.get(dt_game.weekday(), "ВТ"),
+            "day_full": DAYS_RU_FULL.get(dt_game.weekday(), "Вторник"),
+            "title": title,
+            "tag": html.unescape(m_tag.group(1).strip()) if m_tag else "Сезон 02",
+            "category": category,
+            "price": "3 000 ₸",
+            "desc": re.sub(r"\s+", " ", html.unescape(m_desc.group(1))).strip() if m_desc else "",
+            "image_path": html.unescape(m_img.group(1).strip()) if m_img else pick_clean_art_for_game(title),
+            "data_game": html.unescape(m_btn.group(1).strip()) if m_btn else f"{title} ({date_short} в {time_str})",
+        })
+    return games
+
+
+def update_jsonld_event(html_content: str, featured_game: Optional[Dict[str, Any]]) -> str:
+    """Keeps schema.org Event JSON-LD synchronized with the nearest active game."""
+    if not featured_game or not featured_game.get("date_key"):
+        return html_content
+    pattern = re.compile(r'(<script type="application/ld\+json">)([\s\S]*?)(</script>)')
+    m = pattern.search(html_content)
+    if not m:
+        return html_content
+    try:
+        data = json.loads(m.group(2))
+    except Exception:
+        return html_content
+
+    graph = data.get("@graph")
+    if not isinstance(graph, list):
+        return html_content
+
+    updated = False
+    for node in graph:
+        if isinstance(node, dict) and node.get("@type") == "Event":
+            time_str = featured_game.get("time_str", "19:30")
+            node["name"] = f"ACTION Киноквиз — {featured_game.get('title', 'Сезон 02')}"
+            node["startDate"] = f"{featured_game['date_key']}T{time_str}:00+05:00"
+            img_path = featured_game.get("image_path", "assets/images/art-dec08-s02e06.jpg").split("?")[0]
+            node["image"] = f"https://action-kinoquiz-krg.web.app/{img_path}"
+            if featured_game.get("desc"):
+                node["description"] = featured_game["desc"]
+            updated = True
+            break
+
+    if not updated:
+        return html_content
+
+    new_json = "\n" + json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    return html_content[:m.start(2)] + new_json + html_content[m.end(2):]
+
+
 def main():
     parser = argparse.ArgumentParser(description="Synchronize website content with Instagram @action_kinoquiz_krg")
     parser.add_argument("--site-dir", default=".", help="Root directory containing index.html and assets/")
@@ -798,19 +890,17 @@ def main():
         logger.error("index.html not found at %s", index_html_path)
         sys.exit(1)
 
+    with open(index_html_path, "r", encoding="utf-8") as f:
+        original_html = f.read()
+
     logger.info("Starting Instagram synchronization for %s in %s", PROFILE_USERNAME, site_dir)
     state = load_state(state_file_path)
     processed_posts = state.get("processed_posts", {})
+    now_krg = datetime.now(KRG_TZ)
+    logger.info("Current Karaganda time: %s", now_krg.strftime("%Y-%m-%d %H:%M:%S"))
 
     L = create_instaloader_context()
     timeline_posts = fetch_timeline_posts(L, limit=args.limit)
-
-    if not timeline_posts:
-        logger.info("No timeline posts fetched or rate-limited. Exiting cleanly (0).")
-        sys.exit(0)
-
-    now_krg = datetime.now(KRG_TZ)
-    logger.info("Current Karaganda time: %s", now_krg.strftime("%Y-%m-%d %H:%M:%S"))
 
     announcements: List[Dict[str, Any]] = []
     results_list: List[Dict[str, Any]] = []
@@ -818,63 +908,71 @@ def main():
     updated_posts = dict(processed_posts)
     user_agent = getattr(L.context, "user_agent", USER_AGENT_FALLBACK)
 
-    for item in timeline_posts:
-        code = item["code"]
-        caption = item.get("caption", "")
-        post_type = classify_post(caption)
-        logger.info("Post %s classified as %s", code, post_type)
+    if not timeline_posts:
+        # Even when Instagram blocks datacenter IPs, prune expired games already listed in index.html
+        existing_games = parse_existing_html_games(original_html, now_krg)
+        active_announcements = merge_and_filter_announcements(existing_games, now_krg)
+        if len(active_announcements) == len(existing_games):
+            logger.info("Instagram unavailable and no expired games to prune. Exiting cleanly (0).")
+            sys.exit(0)
+        logger.info("Instagram unavailable, pruning %d expired game(s) locally.", len(existing_games) - len(active_announcements))
+    else:
+        for item in timeline_posts:
+            code = item["code"]
+            caption = item.get("caption", "")
+            post_type = classify_post(caption)
+            logger.info("Post %s classified as %s", code, post_type)
 
-        if post_type == "ANNOUNCEMENT":
-            parsed_a = parse_announcement_item(item, site_dir, user_agent, now_krg)
-            announcements.append(parsed_a)
-            updated_posts[code] = {
-                "type": "ANNOUNCEMENT",
-                "date_utc": parsed_a["date_utc"],
-                "title": parsed_a["title"],
-                "date_str": parsed_a["date_str"],
-                "image_path": parsed_a["image_path"],
-            }
-        elif post_type == "SCHEDULE_SUMMARY":
-            parsed_games = parse_schedule_summary_item(item, site_dir, user_agent, now_krg)
-            announcements.extend(parsed_games)
-            updated_posts[code] = {
-                "type": "SCHEDULE_SUMMARY",
-                "date_utc": item["date_utc"].isoformat(),
-                "games_count": len(parsed_games),
-            }
-        elif post_type == "RESULTS":
-            parsed_r = parse_results_item(item, site_dir, user_agent)
-            results_list.append(parsed_r)
-            updated_posts[code] = {
-                "type": "RESULTS",
-                "date_utc": parsed_r["date_utc"],
-                "title": parsed_r["title"],
-                "image_path": parsed_r["image_path"],
-            }
-        elif post_type == "STANDINGS":
-            parsed_s = parse_standings_item(item)
-            standings_list = parsed_s
-            updated_posts[code] = {
-                "type": "STANDINGS",
-                "date_utc": item["date_utc"].isoformat(),
-                "teams_count": len(parsed_s),
-            }
-        else:
-            updated_posts[code] = {
-                "type": post_type,
-                "date_utc": item["date_utc"].isoformat(),
-            }
+            if post_type == "ANNOUNCEMENT":
+                parsed_a = parse_announcement_item(item, site_dir, user_agent, now_krg)
+                announcements.append(parsed_a)
+                updated_posts[code] = {
+                    "type": "ANNOUNCEMENT",
+                    "date_utc": parsed_a["date_utc"],
+                    "title": parsed_a["title"],
+                    "date_str": parsed_a["date_str"],
+                    "image_path": parsed_a["image_path"],
+                }
+            elif post_type == "SCHEDULE_SUMMARY":
+                parsed_games = parse_schedule_summary_item(item, site_dir, user_agent, now_krg)
+                announcements.extend(parsed_games)
+                updated_posts[code] = {
+                    "type": "SCHEDULE_SUMMARY",
+                    "date_utc": item["date_utc"].isoformat(),
+                    "games_count": len(parsed_games),
+                }
+            elif post_type == "RESULTS":
+                parsed_r = parse_results_item(item, site_dir, user_agent)
+                results_list.append(parsed_r)
+                updated_posts[code] = {
+                    "type": "RESULTS",
+                    "date_utc": parsed_r["date_utc"],
+                    "title": parsed_r["title"],
+                    "image_path": parsed_r["image_path"],
+                }
+            elif post_type == "STANDINGS":
+                parsed_s = parse_standings_item(item)
+                standings_list = parsed_s
+                updated_posts[code] = {
+                    "type": "STANDINGS",
+                    "date_utc": item["date_utc"].isoformat(),
+                    "teams_count": len(parsed_s),
+                }
+            else:
+                updated_posts[code] = {
+                    "type": post_type,
+                    "date_utc": item["date_utc"].isoformat(),
+                }
 
-    active_announcements = merge_and_filter_announcements(announcements, now_krg)
+        active_announcements = merge_and_filter_announcements(announcements, now_krg)
+
     logger.info("Active upcoming games found: %d -> %s", len(active_announcements), [a["data_game"] for a in active_announcements])
-
-    with open(index_html_path, "r", encoding="utf-8") as f:
-        original_html = f.read()
 
     html_content = original_html
 
-    # 0. Update Hero Poster Section
+    # 0. Update Hero Poster & JSON-LD Event
     featured_game = active_announcements[0] if active_announcements else None
+    html_content = update_jsonld_event(html_content, featured_game)
     html_content, _ = update_delimited_block(
         html_content,
         "<!-- AUTOSYNC:HERO_POSTER_START -->",

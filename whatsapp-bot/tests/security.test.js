@@ -67,24 +67,36 @@ test('Security & Authentication Module Test Suite', async (t) => {
     assert.equal(security.authenticateRequest(invalidReq), false);
   });
 
-  await t.test('4. Query parameter token authentication (?token=... or ?key=...)', () => {
+  await t.test('4. Query parameter token authentication is disabled by default and opt-in only', () => {
     const validQueryReq = {
       url: '/api/sync-games?token=secrettoken456',
       headers: {}
     };
-    assert.equal(security.authenticateRequest(validQueryReq), true);
+    assert.equal(security.authenticateRequest(validQueryReq), false);
+
+    const optInSecurity = createSecurityManager({
+      adminUser: 'testadmin',
+      adminPassword: 'secretpassword123',
+      apiSecret: 'secrettoken456',
+      allowQueryToken: true
+    });
+    assert.equal(optInSecurity.authenticateRequest(validQueryReq), true);
 
     const validKeyReq = {
       url: '/api/export/excel?key=secrettoken456',
       headers: {}
     };
-    assert.equal(security.authenticateRequest(validKeyReq), true);
+    assert.equal(optInSecurity.authenticateRequest(validKeyReq), true);
 
     const invalidQueryReq = {
       url: '/api/sync-games?token=wrong',
       headers: {}
     };
-    assert.equal(security.authenticateRequest(invalidQueryReq), false);
+    assert.equal(optInSecurity.authenticateRequest(invalidQueryReq), false);
+
+    // Empty credentials must fail closed
+    const unconfigured = createSecurityManager({});
+    assert.equal(unconfigured.authenticateRequest({ url: '/api/status', headers: { authorization: 'Bearer ' } }), false);
   });
 
   await t.test('5. Rate-limiting & brute force lockout after max failed attempts', () => {
@@ -106,12 +118,18 @@ test('Security & Authentication Module Test Suite', async (t) => {
     assert.equal(security.isBlocked(testIp), false);
   });
 
-  await t.test('6. getClientIp extracts forwarded IP or fallback socket', () => {
-    const reqWithForwarded = {
+  await t.test('6. getClientIp trusts X-Forwarded-For only from private proxy and ignores spoofing from public IP', () => {
+    const reqFromPrivateProxy = {
       headers: { 'x-forwarded-for': '203.0.113.195, 10.0.0.1' },
       socket: { remoteAddress: '10.0.0.1' }
     };
-    assert.equal(getClientIp(reqWithForwarded), '203.0.113.195');
+    assert.equal(getClientIp(reqFromPrivateProxy), '203.0.113.195');
+
+    const reqSpoofedPublic = {
+      headers: { 'x-forwarded-for': '1.2.3.4' },
+      socket: { remoteAddress: '198.51.100.77' }
+    };
+    assert.equal(getClientIp(reqSpoofedPublic), '198.51.100.77');
 
     const reqDirect = {
       headers: {},

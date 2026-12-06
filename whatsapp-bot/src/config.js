@@ -34,9 +34,9 @@ export const config = {
   timezone: process.env.TIMEZONE || 'Asia/Almaty',
 
   telegram: {
-    botToken: process.env.TELEGRAM_BOT_TOKEN || '9063876092:AAHscUTNdY39nZ0OJuG8UyKvjL4ibV3-AXE',
-    chatId: process.env.TELEGRAM_CHAT_ID || '-5567159550',
-    adminChatId: process.env.TELEGRAM_ADMIN_CHAT_ID || '443670744',
+    botToken: process.env.TELEGRAM_BOT_TOKEN || '',
+    chatId: process.env.TELEGRAM_CHAT_ID || '',
+    adminChatId: process.env.TELEGRAM_ADMIN_CHAT_ID || '',
     get chatIds() {
       const list = [this.chatId, this.adminChatId].filter(Boolean);
       if (process.env.TELEGRAM_CHAT_IDS) {
@@ -45,7 +45,7 @@ export const config = {
       return [...new Set(list)];
     },
     get enabled() {
-      return Boolean(this.botToken && (this.chatId || this.adminChatId));
+      return Boolean(this.botToken && this.chatIds.length > 0);
     }
   },
 
@@ -79,8 +79,8 @@ export const config = {
 
   security: {
     adminUser: process.env.ADMIN_USER || 'admin',
-    adminPassword: process.env.ADMIN_PASSWORD || 'kinoquiz2026',
-    apiSecret: process.env.API_SECRET || process.env.ADMIN_PASSWORD || 'kinoquiz2026'
+    adminPassword: process.env.ADMIN_PASSWORD || '',
+    apiSecret: process.env.API_SECRET || process.env.ADMIN_PASSWORD || ''
   }
 };
 

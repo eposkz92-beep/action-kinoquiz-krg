@@ -141,6 +141,13 @@ export function initDatabase(dbPath = ':memory:') {
     RETURNING *;
   `);
   const stmtBookingGetById = db.prepare('SELECT * FROM bookings WHERE id = ?;');
+  const stmtBookingCount = db.prepare('SELECT COUNT(*) AS count FROM bookings;');
+  const stmtBookingRecentDup = db.prepare(`
+    SELECT * FROM bookings
+    WHERE captain_phone = ? AND game_title = ? AND status != 'cancelled'
+      AND created_at >= datetime('now', 'localtime', ?)
+    ORDER BY id DESC LIMIT 1;
+  `);
   const stmtBookingListAll = db.prepare('SELECT * FROM bookings ORDER BY created_at DESC LIMIT ?;');
   const stmtBookingListByGame = db.prepare('SELECT * FROM bookings WHERE game_title = ? ORDER BY created_at DESC LIMIT ?;');
 
@@ -265,9 +272,10 @@ export function initDatabase(dbPath = ':memory:') {
       if (numPlayers < 1) throw new Error('Valid players count is required');
       if (!cleanGame) throw new Error('Game title is required');
 
-      // Auto-upsert team and contact records
-      let teamId = null;
+      // Keep team, contact, and booking writes atomic so partial failures cannot leave orphan state.
+      db.exec('BEGIN');
       try {
+        let teamId = null;
         const teamRec = teams.upsert({
           name: cleanTeam,
           captainName: cleanCaptain,
@@ -275,36 +283,48 @@ export function initDatabase(dbPath = ':memory:') {
           defaultPlayersCount: numPlayers
         });
         if (teamRec && teamRec.id) teamId = teamRec.id;
-      } catch {
-        // Fallback if team upsert fails
-      }
 
-      try {
         contacts.upsert({
           phone: normPhone,
           name: cleanCaptain,
           teamName: cleanTeam,
           role: 'captain'
         });
-      } catch {
-        // Fallback if contact upsert fails
-      }
 
-      return stmtBookingInsert.get(
-        teamId,
-        cleanTeam,
-        cleanCaptain,
-        normPhone,
-        numPlayers,
-        cleanGame,
-        cleanDate,
-        cleanStr(source) || 'whatsapp',
-        cleanStr(status) || 'confirmed',
-        cleanStr(notes) || null
-      );
+        const booking = stmtBookingInsert.get(
+          teamId,
+          cleanTeam,
+          cleanCaptain,
+          normPhone,
+          numPlayers,
+          cleanGame,
+          cleanDate,
+          cleanStr(source) || 'whatsapp',
+          cleanStr(status) || 'confirmed',
+          cleanStr(notes) || null
+        );
+        db.exec('COMMIT');
+        return booking;
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {}
+        throw err;
+      }
     },
     getById(id) {
       return stmtBookingGetById.get(Number(id)) || null;
+    },
+    count() {
+      const row = stmtBookingCount.get();
+      return Number(row?.count || 0);
+    },
+    findRecentDuplicate({ captainPhone, gameTitle, windowMinutes = 5 }) {
+      const normPhone = normalizePhone(captainPhone);
+      const cleanGame = cleanStr(gameTitle);
+      if (!normPhone || !cleanGame) return null;
+      const offset = `-${Math.max(1, Number(windowMinutes) || 5)} minutes`;
+      return stmtBookingRecentDup.get(normPhone, cleanGame, offset) || null;
     },
     list({ gameTitle, gameDate, status, limit = 100 } = {}) {
       const lim = Number(limit) || 100;

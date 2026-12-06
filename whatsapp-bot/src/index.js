@@ -67,9 +67,66 @@ const botRootDir = path.resolve(__dirname, '..');
 
 const securityManager = createSecurityManager({
   adminUser: config.security?.adminUser || 'admin',
-  adminPassword: config.security?.adminPassword || 'kinoquiz2026',
-  apiSecret: config.security?.apiSecret || 'kinoquiz2026'
+  adminPassword: config.security?.adminPassword || '',
+  apiSecret: config.security?.apiSecret || '',
+  allowQueryToken: false
 });
+
+const publicBookingHits = new Map();
+const PUBLIC_BOOK_WINDOW_MS = 10 * 60 * 1000;
+const PUBLIC_BOOK_MAX_PER_IP = 5;
+
+function checkPublicBookingRateLimit(ip) {
+  const now = Date.now();
+  if (publicBookingHits.size > 1000) {
+    for (const [k, stamps] of publicBookingHits) {
+      const fresh = stamps.filter((t) => now - t < PUBLIC_BOOK_WINDOW_MS);
+      if (fresh.length === 0) publicBookingHits.delete(k);
+      else publicBookingHits.set(k, fresh);
+    }
+  }
+  const stamps = (publicBookingHits.get(ip) || []).filter((t) => now - t < PUBLIC_BOOK_WINDOW_MS);
+  if (stamps.length >= PUBLIC_BOOK_MAX_PER_IP) {
+    publicBookingHits.set(ip, stamps);
+    return false;
+  }
+  stamps.push(now);
+  publicBookingHits.set(ip, stamps);
+  return true;
+}
+
+function readJsonBody(req, maxBytes = 16384) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const chunks = [];
+    let aborted = false;
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        aborted = true;
+        const err = new Error('Payload too large');
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (aborted) return;
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(JSON.parse(raw || '{}'));
+      } catch {
+        const err = new Error('Invalid JSON payload');
+        err.statusCode = 400;
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
 
 // 1. Logger
 const logger = pino({
@@ -125,7 +182,6 @@ function renderWebDashboard(qrDataUrl) {
   const totalRevenue = totalPlayers * pricePerPlayer;
   const venueCapacity = Number(config.quiz?.venueCapacity) || 60;
   const activeGames = getActiveGames();
-  const adminToken = config.security?.adminPassword || 'kinoquiz2026';
 
   // 0. Historical Games Archive
   const archiveData = getGamesArchive(db, config);
@@ -1061,21 +1117,12 @@ function renderWebDashboard(qrDataUrl) {
   </style>
 
   <script>
-    const ADMIN_TOKEN = '${adminToken}';
-    const ADMIN_AUTH = 'Basic ' + btoa('admin:' + ADMIN_TOKEN);
-
     function apiFetch(path, options = {}) {
       const cleanOrigin = window.location.protocol + '//' + window.location.host;
       const urlObj = new URL(path, cleanOrigin);
-      urlObj.searchParams.set('token', ADMIN_TOKEN);
-      const headers = {
-        'Authorization': ADMIN_AUTH,
-        ...(options.headers || {})
-      };
       return fetch(urlObj.toString(), {
         ...options,
-        credentials: 'include',
-        headers
+        credentials: 'include'
       });
     }
 
@@ -2308,7 +2355,7 @@ async function handleWebRequest(req, res) {
         status: isConnected ? 'connected' : currentQrCode ? 'qr_ready' : 'starting',
         phone: botPhone,
         uptime: process.uptime(),
-        bookingsCount: db.bookings.list({ limit: 1 }).length
+        bookingsCount: db.bookings.count()
       })
     );
     return;
@@ -2417,6 +2464,11 @@ async function handleWebRequest(req, res) {
   }
 
   if (url.pathname === '/api/restart-auth') {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'application/json', 'Allow': 'POST' });
+      res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed. Use POST.' }));
+      return;
+    }
     await restartAuth();
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, message: 'Cleared credentials and restarting auth...' }));
@@ -2577,271 +2629,289 @@ async function handleWebRequest(req, res) {
     return;
   }
 
-  // Public website booking endpoint: saves booking, updates contacts, and auto-sends WhatsApp confirmation to captain
+  // Public website booking endpoint: rate-limited, size-capped, deduplicated
   if (url.pathname === '/api/public/book' && req.method === 'POST') {
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', async () => {
-      try {
-        const payload = JSON.parse(body || '{}');
-        const isNoTeam = Boolean(
-          payload.noTeam ||
-          payload.no_team ||
-          (payload.notes && payload.notes.includes('ИЩЕТ КОМАНДУ')) ||
-          payload.teamName === 'Ищу команду' ||
-          payload.team === 'Ищу команду'
-        );
-        let teamName = (payload.teamName || payload.team_name || payload.team || '').trim();
-        let captainName = (payload.captainName || payload.captain_name || payload.captain || '').trim();
+    if (!checkPublicBookingRateLimit(clientIp)) {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '600' });
+      res.end(JSON.stringify({ ok: false, error: 'Слишком много заявок. Попробуйте снова через несколько минут.' }));
+      return;
+    }
+    try {
+      const payload = await readJsonBody(req, 16384);
+      const isNoTeam = Boolean(
+        payload.noTeam ||
+        payload.no_team ||
+        (payload.notes && payload.notes.includes('ИЩЕТ КОМАНДУ')) ||
+        payload.teamName === 'Ищу команду' ||
+        payload.team === 'Ищу команду'
+      );
+      let teamName = (payload.teamName || payload.team_name || payload.team || '').trim();
+      let captainName = (payload.captainName || payload.captain_name || payload.captain || '').trim();
 
-        if (isNoTeam) {
-          if (!teamName || teamName === 'Ищу команду') {
-            teamName = 'Ищу команду';
-          }
-          if (!captainName) {
-            captainName = 'Игрок без команды';
-          }
-        } else if (!teamName && captainName) {
-          teamName = captainName;
+      if (isNoTeam) {
+        if (!teamName || teamName === 'Ищу команду') {
+          teamName = 'Ищу команду';
         }
-
-        const rawPhone = (payload.captainPhone || payload.captain_phone || payload.phone || '').trim();
-        let rawPlayers = payload.playersCount || payload.players_count || payload.players || (isNoTeam ? 1 : 6);
-        if (typeof rawPlayers === 'string') {
-          const matchNum = rawPlayers.match(/\d+/);
-          rawPlayers = matchNum ? parseInt(matchNum[0], 10) : (isNoTeam ? 1 : 6);
+        if (!captainName) {
+          captainName = 'Игрок без команды';
         }
-        const playersCount = isNaN(rawPlayers) || rawPlayers <= 0 ? (isNoTeam ? 1 : 6) : rawPlayers;
-        let gameTitle = (payload.gameTitle || payload.game_title || payload.game || '').trim();
-        let gameDate = (payload.gameDate || payload.game_date || payload.date || '').trim();
-        let notes = (payload.notes || payload.comment || payload.league || '').trim();
-        if (isNoTeam && !notes.includes('ИЩЕТ КОМАНДУ')) {
-          notes = ('[ИЩЕТ КОМАНДУ] ' + notes).trim();
+      } else if (!teamName && captainName) {
+        teamName = captainName;
+      }
+
+      const rawPhone = (payload.captainPhone || payload.captain_phone || payload.phone || '').trim();
+      let rawPlayers = payload.playersCount || payload.players_count || payload.players || (isNoTeam ? 1 : 6);
+      if (typeof rawPlayers === 'string') {
+        const matchNum = rawPlayers.match(/\d+/);
+        rawPlayers = matchNum ? parseInt(matchNum[0], 10) : (isNoTeam ? 1 : 6);
+      }
+      const playersCount = isNaN(rawPlayers) || rawPlayers <= 0 ? (isNoTeam ? 1 : 6) : Math.min(rawPlayers, 30);
+      let gameTitle = (payload.gameTitle || payload.game_title || payload.game || '').trim();
+      let gameDate = (payload.gameDate || payload.game_date || payload.date || '').trim();
+      let notes = (payload.notes || payload.comment || payload.league || '').trim().slice(0, 500);
+      if (isNoTeam && !notes.includes('ИЩЕТ КОМАНДУ')) {
+        notes = ('[ИЩЕТ КОМАНДУ] ' + notes).trim();
+      }
+
+      // Smart game date extraction if not provided directly
+      if (!gameDate && gameTitle.includes('(')) {
+        const dateMatch = gameTitle.match(/\(([^)]+)\)/);
+        if (dateMatch) {
+          gameDate = dateMatch[1].trim();
+          gameTitle = gameTitle.replace(/\s*\([^)]+\)/, '').trim();
         }
+      }
 
-        // Smart game date extraction if not provided directly
-        if (!gameDate && gameTitle.includes('(')) {
-          const dateMatch = gameTitle.match(/\(([^)]+)\)/);
-          if (dateMatch) {
-            gameDate = dateMatch[1].trim();
-            gameTitle = gameTitle.replace(/\s*\([^)]+\)/, '').trim();
-          }
-        }
-
-        // Match with catalog active games if date is still missing
-        if (!gameDate) {
-          try {
-            const activeGames = getActiveGames();
-            const matchedGame = activeGames.find(g =>
-              (g.title || '').toLowerCase().includes(gameTitle.toLowerCase()) ||
-              gameTitle.toLowerCase().includes((g.title || '').toLowerCase())
-            );
-            if (matchedGame && matchedGame.date) {
-              gameDate = matchedGame.date;
-            }
-          } catch (e) {}
-        }
-
-        if (!gameDate) {
-          gameDate = gameTitle.toLowerCase().includes('аним') ? '24 ноября 2026 в 19:30' : '17 ноября 2026 в 19:30';
-        }
-
-        if (!teamName && !captainName) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'Пожалуйста, укажите название команды или ваше имя' }));
-          return;
-        }
-
-        if (!rawPhone) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'Пожалуйста, укажите номер телефона капитана' }));
-          return;
-        }
-
-        let digits = String(rawPhone).replace(/\D/g, '');
-        if (digits.length === 11 && digits.startsWith('8')) {
-          digits = '7' + digits.slice(1);
-        } else if (digits.length === 10) {
-          digits = '7' + digits;
-        }
-
-        if (digits.length < 11 || !digits.startsWith('7')) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'Некорректный номер телефона. Укажите номер в формате +7 (7XX) XXX-XX-XX' }));
-          return;
-        }
-
-        const normPhone = '+' + digits;
-
-        // 1. Create booking in DB
-        const booking = db.bookings.create({
-          teamName: isNoTeam ? 'Ищу команду' : teamName,
-          captainName: captainName || teamName,
-          captainPhone: normPhone,
-          playersCount: isNoTeam ? 1 : playersCount,
-          gameTitle: gameTitle || 'ACTION Киноквиз',
-          gameDate: gameDate,
-          source: 'website',
-          status: 'confirmed',
-          notes
-        });
-
-        // 2. Upsert captain to contacts for broadcast database
-        if (db.contacts) {
-          try {
-            db.contacts.upsert({
-              phone: normPhone,
-              name: captainName || teamName,
-              teamName: teamName,
-              role: isNoTeam ? 'player' : 'captain'
-            });
-          } catch (cErr) {
-            logger.warn({ cErr: cErr.message }, 'Failed to upsert contact from website booking');
-          }
-        }
-
-        // 3. Send WhatsApp confirmation message directly to captain
-        let waSent = false;
-        if (currentSock && isConnected) {
-          try {
-            const captainJid = phoneToJid(normPhone);
-            if (captainJid) {
-              const greetingName = captainName ? `, ${captainName}` : '';
-              const datePart = booking.game_date ? ` (${booking.game_date})` : '';
-              const confirmationText = isNoTeam
-                ? [
-                    `🎉 *Здравствуйте${greetingName}!*`,
-                    '',
-                    `Ваша заявка на *ACTION Киноквиз* успешно принята! 🎬🍿`,
-                    '',
-                    `🙋‍♂️ *Статус:* 🔍 *Игрок без команды (подбираем состав)*`,
-                    `♟️ *Количество участников:* 1 чел.`,
-                    `📅 *Игра:* ${booking.game_title}${datePart}`,
-                    `📍 *Место:* ${config.quiz?.location || 'Караоке-бар «То Место» (пр. Нуркена Абдирова, 5)'}`,
-                    `💰 *Взнос:* 3 000 ₸ с игрока`,
-                    '',
-                    `Организаторы подберут вам классную команду перед началом игры к 19:30! ✨`,
-                    '',
-                    `_Если возникнут вопросы или изменятся планы — просто ответьте на это сообщение._`
-                  ].join('\n')
-                : [
-                    `🎉 *Здравствуйте${greetingName}!*`,
-                    '',
-                    `Ваша бронь стола на *ACTION Киноквиз* успешно принята! 🎬🍿`,
-                    '',
-                    `👥 *Команда:* «${teamName}»`,
-                    `♟️ *Количество игроков:* ${booking.players_count} чел.`,
-                    `📅 *Игра:* ${booking.game_title}${datePart}`,
-                    `📍 *Место:* ${config.quiz?.location || 'Караоке-бар «То Место» (пр. Нуркена Абдирова, 5)'}`,
-                    `💰 *Взнос:* 3 000 ₸ с игрока`,
-                    '',
-                    `Стол закреплён за вашей командой! Ждём вас к 19:30! ✨`,
-                    '',
-                    `_Если изменятся планы или состав команды — просто напишите нам в ответ на это сообщение._`
-                  ].join('\n');
-
-              await currentSock.sendMessage(captainJid, { text: confirmationText });
-              waSent = true;
-              logger.info({ captainPhone: normPhone, captainJid, bookingId: booking.id }, 'WhatsApp confirmation sent to captain');
-            }
-          } catch (waErr) {
-            logger.warn({ waErr: waErr.message, normPhone }, 'Failed to deliver WhatsApp confirmation to captain');
-          }
-        } else {
-          logger.info({ normPhone, isConnected }, 'WhatsApp not connected, skipped direct message');
-        }
-
-        // 4. Send Telegram alert to organizers
-        let telegramResult = null;
+      // Match with catalog active games if date is still missing
+      if (!gameDate) {
         try {
-          telegramResult = await sendBookingAlert(booking, null, { isWebBooking: true });
-          logger.info({ telegramResult, bookingId: booking.id }, 'Telegram alert dispatched for website booking');
-        } catch (tgErr) {
-          logger.warn({ tgErr: tgErr.message }, 'Telegram alert failed in /api/public/book');
-        }
+          const activeGames = getActiveGames();
+          const matchedGame = activeGames.find(g =>
+            (g.title || '').toLowerCase().includes(gameTitle.toLowerCase()) ||
+            gameTitle.toLowerCase().includes((g.title || '').toLowerCase())
+          ) || activeGames[0];
+          if (matchedGame && matchedGame.dateStr) {
+            gameDate = `${matchedGame.dateStr} в ${matchedGame.timeStr || '19:30'}`;
+          }
+        } catch (e) {}
+      }
 
+      if (!gameDate) {
+        gameDate = 'Ближайший вторник в 19:30';
+      }
+
+      if (!teamName && !captainName) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Пожалуйста, укажите название команды или ваше имя' }));
+        return;
+      }
+
+      if (!rawPhone) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Пожалуйста, укажите номер телефона капитана' }));
+        return;
+      }
+
+      let digits = String(rawPhone).replace(/\D/g, '');
+      if (digits.length === 11 && digits.startsWith('8')) {
+        digits = '7' + digits.slice(1);
+      } else if (digits.length === 10) {
+        digits = '7' + digits;
+      }
+
+      if (digits.length < 11 || !digits.startsWith('7')) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Некорректный номер телефона. Укажите номер в формате +7 (7XX) XXX-XX-XX' }));
+        return;
+      }
+
+      const normPhone = '+' + digits;
+      const finalGameTitle = gameTitle || 'ACTION Киноквиз';
+
+      // Guard against accidental double-clicks / retries within 5 minutes
+      const existingDup = db.bookings.findRecentDuplicate({
+        captainPhone: normPhone,
+        gameTitle: finalGameTitle,
+        windowMinutes: 5
+      });
+      if (existingDup) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           ok: true,
-          message: 'Бронь успешно создана и сохранена в базу!',
-          booking,
-          waSent,
-          telegramSent: Boolean(telegramResult)
+          duplicate: true,
+          message: 'Бронь уже принята и сохранена в базе!',
+          booking: existingDup,
+          waSent: false,
+          telegramSent: false
         }));
-      } catch (err) {
-        logger.error({ err: err.message }, 'Error handling /api/public/book');
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
+        return;
       }
-    });
+
+      // 1. Create booking in DB (atomic transaction upserts team + contact)
+      const booking = db.bookings.create({
+        teamName: isNoTeam ? 'Ищу команду' : teamName,
+        captainName: captainName || teamName,
+        captainPhone: normPhone,
+        playersCount: isNoTeam ? 1 : playersCount,
+        gameTitle: finalGameTitle,
+        gameDate: gameDate,
+        source: 'website',
+        status: 'confirmed',
+        notes
+      });
+
+      // 2. Keep solo player role accurate in contacts
+      if (isNoTeam && db.contacts) {
+        try {
+          db.contacts.upsert({
+            phone: normPhone,
+            name: captainName || teamName,
+            teamName: 'Ищу команду',
+            role: 'player'
+          });
+        } catch (cErr) {
+          logger.warn({ cErr: cErr.message }, 'Failed to update solo player contact role');
+        }
+      }
+
+      // 3. Send WhatsApp confirmation message directly to captain
+      let waSent = false;
+      if (currentSock && isConnected) {
+        try {
+          const captainJid = phoneToJid(normPhone);
+          if (captainJid) {
+            const greetingName = captainName ? `, ${captainName}` : '';
+            const datePart = booking.game_date ? ` (${booking.game_date})` : '';
+            const confirmationText = isNoTeam
+              ? [
+                  `🎉 *Здравствуйте${greetingName}!*`,
+                  '',
+                  `Ваша заявка на *ACTION Киноквиз* успешно принята! 🎬🍿`,
+                  '',
+                  `🙋‍♂️ *Статус:* 🔍 *Игрок без команды (подбираем состав)*`,
+                  `♟️ *Количество участников:* 1 чел.`,
+                  `📅 *Игра:* ${booking.game_title}${datePart}`,
+                  `📍 *Место:* ${config.quiz?.location || 'Караоке-бар «То Место» (пр. Нуркена Абдирова, 5)'}`,
+                  `💰 *Взнос:* 3 000 ₸ с игрока`,
+                  '',
+                  `Организаторы подберут вам классную команду перед началом игры к 19:30! ✨`,
+                  '',
+                  `_Если возникнут вопросы или изменятся планы — просто ответьте на это сообщение._`
+                ].join('\n')
+              : [
+                  `🎉 *Здравствуйте${greetingName}!*`,
+                  '',
+                  `Ваша бронь стола на *ACTION Киноквиз* успешно принята! 🎬🍿`,
+                  '',
+                  `👥 *Команда:* «${teamName}»`,
+                  `♟️ *Количество игроков:* ${booking.players_count} чел.`,
+                  `📅 *Игра:* ${booking.game_title}${datePart}`,
+                  `📍 *Место:* ${config.quiz?.location || 'Караоке-бар «То Место» (пр. Нуркена Абдирова, 5)'}`,
+                  `💰 *Взнос:* 3 000 ₸ с игрока`,
+                  '',
+                  `Стол закреплён за вашей командой! Ждём вас к 19:30! ✨`,
+                  '',
+                  `_Если изменятся планы или состав команды — просто напишите нам в ответ на это сообщение._`
+                ].join('\n');
+
+            await currentSock.sendMessage(captainJid, { text: confirmationText });
+            waSent = true;
+            logger.info({ captainPhone: normPhone, captainJid, bookingId: booking.id }, 'WhatsApp confirmation sent to captain');
+          }
+        } catch (waErr) {
+          logger.warn({ waErr: waErr.message, normPhone }, 'Failed to deliver WhatsApp confirmation to captain');
+        }
+      } else {
+        logger.info({ normPhone, isConnected }, 'WhatsApp not connected, skipped direct message');
+      }
+
+      // 4. Send Telegram alert to organizers
+      let telegramResult = null;
+      try {
+        telegramResult = await sendBookingAlert(booking, null, { isWebBooking: true });
+        logger.info({ telegramResult, bookingId: booking.id }, 'Telegram alert dispatched for website booking');
+      } catch (tgErr) {
+        logger.warn({ tgErr: tgErr.message }, 'Telegram alert failed in /api/public/book');
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        message: 'Бронь успешно создана и сохранена в базу!',
+        booking,
+        waSent,
+        telegramSent: Boolean(telegramResult)
+      }));
+    } catch (err) {
+      const status = err.statusCode || 500;
+      logger.error({ err: err.message, status }, 'Error handling /api/public/book');
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
     return;
   }
 
   if (url.pathname === '/api/bookings/create' && req.method === 'POST') {
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', async () => {
-      try {
-        const payload = JSON.parse(body || '{}');
-        const isNoTeam = Boolean(
-          payload.noTeam ||
-          payload.no_team ||
-          (payload.notes && payload.notes.includes('ИЩЕТ КОМАНДУ')) ||
-          payload.teamName === 'Ищу команду' ||
-          payload.team_name === 'Ищу команду'
-        );
-        let teamName = (payload.teamName || payload.team_name || (isNoTeam ? 'Ищу команду' : '')).trim();
-        let captainName = (payload.captainName || payload.captain_name || (isNoTeam ? 'Игрок без команды' : teamName)).trim();
-        let notes = (payload.notes || '').trim();
-        if (isNoTeam && !notes.includes('ИЩЕТ КОМАНДУ')) {
-          notes = ('[ИЩЕТ КОМАНДУ] ' + notes).trim();
-        }
-        let rawPhone = (payload.captainPhone || payload.captain_phone || '').trim();
-        let digits = String(rawPhone).replace(/\D/g, '');
-        if (digits.length === 11 && digits.startsWith('8')) {
-          digits = '7' + digits.slice(1);
-        } else if (digits.length === 10) {
-          digits = '7' + digits;
-        }
-        const cleanPhone = digits ? ('+' + digits) : rawPhone;
-
-        const booking = db.bookings.create({
-          teamName: isNoTeam ? 'Ищу команду' : (teamName || captainName),
-          captainName: captainName || teamName,
-          captainPhone: cleanPhone,
-          playersCount: isNoTeam ? 1 : (payload.playersCount || payload.players_count || 5),
-          gameTitle: payload.gameTitle || payload.game_title,
-          gameDate: payload.gameDate || payload.game_date,
-          source: payload.source || 'web',
-          status: payload.status || 'confirmed',
-          notes
-        });
-
-        if (db.contacts && booking.captain_phone) {
-          try {
-            db.contacts.upsert({
-              phone: normalizePhone(booking.captain_phone),
-              name: booking.captain_name,
-              teamName: booking.team_name,
-              role: isNoTeam ? 'player' : 'captain'
-            });
-          } catch (cErr) {}
-        }
-
-        let telegramResult = null;
-        try {
-          telegramResult = await sendBookingAlert(booking);
-        } catch (tgErr) {
-          logger.warn({ tgErr }, 'Telegram alert failed in /api/bookings/create');
-        }
-
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, booking, telegram: telegramResult }));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
+    try {
+      const payload = await readJsonBody(req, 65536);
+      const isNoTeam = Boolean(
+        payload.noTeam ||
+        payload.no_team ||
+        (payload.notes && payload.notes.includes('ИЩЕТ КОМАНДУ')) ||
+        payload.teamName === 'Ищу команду' ||
+        payload.team_name === 'Ищу команду'
+      );
+      let teamName = (payload.teamName || payload.team_name || (isNoTeam ? 'Ищу команду' : '')).trim();
+      let captainName = (payload.captainName || payload.captain_name || (isNoTeam ? 'Игрок без команды' : teamName)).trim();
+      let notes = (payload.notes || '').trim();
+      if (isNoTeam && !notes.includes('ИЩЕТ КОМАНДУ')) {
+        notes = ('[ИЩЕТ КОМАНДУ] ' + notes).trim();
       }
-    });
+      let rawPhone = (payload.captainPhone || payload.captain_phone || '').trim();
+      let digits = String(rawPhone).replace(/\D/g, '');
+      if (digits.length === 11 && digits.startsWith('8')) {
+        digits = '7' + digits.slice(1);
+      } else if (digits.length === 10) {
+        digits = '7' + digits;
+      }
+      const cleanPhone = digits ? ('+' + digits) : rawPhone;
+
+      const booking = db.bookings.create({
+        teamName: isNoTeam ? 'Ищу команду' : (teamName || captainName),
+        captainName: captainName || teamName,
+        captainPhone: cleanPhone,
+        playersCount: isNoTeam ? 1 : (payload.playersCount || payload.players_count || 5),
+        gameTitle: payload.gameTitle || payload.game_title,
+        gameDate: payload.gameDate || payload.game_date,
+        source: payload.source || 'web',
+        status: payload.status || 'confirmed',
+        notes
+      });
+
+      if (isNoTeam && db.contacts && booking.captain_phone) {
+        try {
+          db.contacts.upsert({
+            phone: normalizePhone(booking.captain_phone),
+            name: booking.captain_name,
+            teamName: booking.team_name,
+            role: 'player'
+          });
+        } catch (cErr) {}
+      }
+
+      let telegramResult = null;
+      try {
+        telegramResult = await sendBookingAlert(booking);
+      } catch (tgErr) {
+        logger.warn({ tgErr }, 'Telegram alert failed in /api/bookings/create');
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, booking, telegram: telegramResult }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
     return;
   }
 
@@ -2894,36 +2964,32 @@ async function handleWebRequest(req, res) {
   }
 
   if (url.pathname === '/api/broadcast/send' && req.method === 'POST') {
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', async () => {
-      try {
-        const payload = JSON.parse(body || '{}');
-        const result = await executeManualBroadcast({
-          db,
-          broadcaster,
-          type: payload.type || 'custom',
-          target: payload.target || 'game',
-          gameTitle: payload.gameTitle || '',
-          gameDate: payload.gameDate || '',
-          customText: payload.customText || '',
-          newDate: payload.newDate || '',
-          newTime: payload.newTime || '19:30',
-          reason: payload.reason || '',
-          overrideTemplate: payload.overrideTemplate || (payload.type === 'freeform' ? payload.customText : null),
-          selectedPhones: payload.selectedPhones || null,
-          manualRecipients: payload.manualRecipients || null,
-          telegramAlertFn: (alertData) => sendBroadcastLaunchAlert(alertData)
-        });
+    try {
+      const payload = await readJsonBody(req, 65536);
+      const result = await executeManualBroadcast({
+        db,
+        broadcaster,
+        type: payload.type || 'custom',
+        target: payload.target || 'game',
+        gameTitle: payload.gameTitle || '',
+        gameDate: payload.gameDate || '',
+        customText: payload.customText || '',
+        newDate: payload.newDate || '',
+        newTime: payload.newTime || '19:30',
+        reason: payload.reason || '',
+        overrideTemplate: payload.overrideTemplate || (payload.type === 'freeform' ? payload.customText : null),
+        selectedPhones: payload.selectedPhones || null,
+        manualRecipients: payload.manualRecipients || null,
+        telegramAlertFn: (alertData) => sendBroadcastLaunchAlert(alertData)
+      });
 
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(result));
-      } catch (err) {
-        logger.error({ err }, 'Error in /api/broadcast/send');
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
-      }
-    });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } catch (err) {
+      logger.error({ err }, 'Error in /api/broadcast/send');
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
     return;
   }
 
@@ -3033,7 +3099,10 @@ async function startBot() {
 
   currentSock = sock;
 
-  // Initialize Tuesday Game-Day Scheduler
+  // Initialize Tuesday Game-Day Scheduler once cleanly (stop prior task on reconnects)
+  if (scheduler && typeof scheduler.stop === 'function') {
+    scheduler.stop();
+  }
   scheduler = await initGameDayScheduler({
     db,
     getActiveGames,
@@ -3183,19 +3252,16 @@ async function startBot() {
             db.contacts.upsert({
               phone: booking.captain_phone,
               name: booking.captain_name,
-              team: booking.team_name
+              teamName: booking.team_name
             });
           } catch (contactErr) {
             logger.warn({ err: contactErr }, 'Failed to upsert contact');
           }
 
-          // Dispatch Telegram notification to organizer
+          // Dispatch Telegram notification to all configured organizer chats
           if (config.telegram.enabled) {
             logger.info('Dispatching booking alert to Telegram...');
-            sendBookingAlert(booking, {
-              botToken: config.telegram.botToken,
-              chatId: config.telegram.chatId
-            }).then((res) => {
+            sendBookingAlert(booking).then((res) => {
               if (res.success) {
                 logger.info({ messageId: res.messageId }, 'Telegram notification sent');
               } else {

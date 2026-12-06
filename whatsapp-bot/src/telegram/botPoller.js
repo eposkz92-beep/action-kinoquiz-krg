@@ -38,6 +38,13 @@ function makeProgressBar(current, total) {
 export function startTelegramPoller({ db, config, logger, syncRepositoryGames, broadcaster, getWhatsAppStatus, restartAuth }) {
   const token = config.telegram?.botToken;
   const targetChatId = String(config.telegram?.chatId || '');
+  const authorizedChats = new Set(
+    (Array.isArray(config.telegram?.chatIds) && config.telegram.chatIds.length > 0
+      ? config.telegram.chatIds
+      : [targetChatId, config.telegram?.adminChatId]
+    ).map(id => String(id || '').trim()).filter(Boolean)
+  );
+  const isAuthorizedChat = (chatId) => authorizedChats.size > 0 && authorizedChats.has(String(chatId || '').trim());
   const venueCapacity = Number(config.quiz?.venueCapacity) || 60; // Max capacity in Karaoke Bar "To Mesto"
 
   if (!token) {
@@ -1452,10 +1459,8 @@ export function startTelegramPoller({ db, config, logger, syncRepositoryGames, b
         const firstWord = text.split(/\s+/)[0].toLowerCase().replace('@actionquiz_bot', '');
         const args = text.slice(firstWord.length).trim();
 
-        // Security check
-        const isAuthorized = !targetChatId || chatId === targetChatId;
-
-        if (!isAuthorized) {
+        // Security check against all configured organizer chats (fail-closed)
+        if (!isAuthorizedChat(chatId)) {
           logger.warn({ chatId, from: msg.from?.username }, 'Unauthorized Telegram interaction ignored');
           return;
         }
@@ -1550,9 +1555,15 @@ export function startTelegramPoller({ db, config, logger, syncRepositoryGames, b
       // 2. Handle inline button callbacks
       if (update.callback_query) {
         const cq = update.callback_query;
-        const chatId = String(cq.message?.chat?.id);
+        const chatId = String(cq.message?.chat?.id || '');
         const messageId = cq.message?.message_id;
         const data = cq.data;
+
+        if (!isAuthorizedChat(chatId)) {
+          logger.warn({ chatId, from: cq.from?.username, data }, 'Unauthorized Telegram callback ignored');
+          await answerCallbackQuery(cq.id, 'Доступ запрещён');
+          return;
+        }
 
         await answerCallbackQuery(cq.id);
 
@@ -1577,9 +1588,11 @@ export function startTelegramPoller({ db, config, logger, syncRepositoryGames, b
         } else if (data === 'bookings') {
           await sendBookingsList(chatId);
         } else if (data === 'filter_game_1') {
-          await sendBookingsList(chatId, 'Киномарафон');
+          const games = getActiveGames();
+          await sendBookingsList(chatId, games[0]?.title || null);
         } else if (data === 'filter_game_2') {
-          await sendBookingsList(chatId, 'Аниме');
+          const games = getActiveGames();
+          await sendBookingsList(chatId, games[1]?.title || null);
         } else if (data === 'excel') {
           await sendExcelDocument(chatId);
         } else if (data === 'phones' || data === 'phones_all') {

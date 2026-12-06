@@ -37,8 +37,12 @@ function normalizePrice(str) {
  * @returns {string}
  */
 function findSiteDir(dir) {
+  // Respect an explicitly supplied directory so tests and custom paths do not silently fall back to workspace root.
+  if (dir) {
+    return dir;
+  }
+
   const candidateList = [
-    dir,
     process.env.PARENT_DIR,
     path.resolve(__dirname, '../../..'),
     path.resolve(__dirname, '../..')
@@ -50,7 +54,7 @@ function findSiteDir(dir) {
     }
   }
 
-  return dir || path.resolve(__dirname, '../../..');
+  return path.resolve(__dirname, '../../..');
 }
 
 /**
