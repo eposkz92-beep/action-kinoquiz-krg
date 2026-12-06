@@ -1297,16 +1297,17 @@ function setupShareInviteButton({ gameTitle, gameDate, team, noTeam }) {
 
   btn.addEventListener('click', () => openModal(heroBtn?.dataset.game || ''));
 
-  let heroVisible = true;
+  const triggerEl = document.querySelector('.hero-actions') || hero;
+  let triggerVisible = true;
   function syncBarVisibility() {
     const modalOpen = modal.classList.contains('show');
-    bar.classList.toggle('visible', !heroVisible && !modalOpen);
+    bar.classList.toggle('visible', !triggerVisible && !modalOpen);
   }
   if ('IntersectionObserver' in window) {
     new IntersectionObserver((entries) => {
-      heroVisible = entries[0]?.isIntersecting ?? true;
+      triggerVisible = entries[0]?.isIntersecting ?? true;
       syncBarVisibility();
-    }, { threshold: 0.15 }).observe(hero);
+    }, { threshold: 0 }).observe(triggerEl);
   }
   const origObserver = new MutationObserver(syncBarVisibility);
   origObserver.observe(modal, { attributes: true, attributeFilter: ['class'] });
