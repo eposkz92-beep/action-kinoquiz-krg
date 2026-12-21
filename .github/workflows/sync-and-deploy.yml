@@ -4,6 +4,11 @@ on:
   schedule:
     # Every 6 hours (05:00, 11:00, 17:00, 23:00 Asia/Almaty UTC+5)
     - cron: '0 */6 * * *'
+  push:
+    branches:
+      - main
+    paths:
+      - 'schedule.json'
   workflow_dispatch:
 
 permissions:
@@ -29,9 +34,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Run sync unit tests
+        run: |
+          python -m unittest discover -s tests -v
+
       - name: Run Instagram synchronization
         env:
           INSTAGRAM_SESSIONID: ${{ secrets.INSTAGRAM_SESSIONID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python scripts/sync_instagram.py --site-dir .
 

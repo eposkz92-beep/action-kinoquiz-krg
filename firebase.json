@@ -8,7 +8,9 @@
       "**/.*",
       "whatsapp-bot/**",
       "scripts/**",
+      "tests/**",
       "instagram_state.json",
+      "schedule.json",
       "requirements.txt",
       "*.py",
       "*.md"

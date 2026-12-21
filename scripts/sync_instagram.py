@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """
-Instagram Synchronization Engine for Action Kinoquiz Karaganda
-Fetches announcements, schedule summaries, game results, and season standings from @action_kinoquiz_krg
-using the single-request timeline payload (no per-post GraphQL calls), downloads poster media,
-and updates index.html within AUTOSYNC delimited markers in the Cinema Festival Awards Night layout.
+Instagram & Local Schedule Synchronization Engine for Action Kinoquiz Karaganda.
+
+Features:
+- Multi-strategy Instagram fetching (web_profile_info API with session + anonymous fallback,
+  then Instaloader page data with session + anonymous fallback).
+- Throttled Telegram alerts when Instagram sync fails or INSTAGRAM_SESSIONID expires.
+- Local schedule.json source of truth + CLI helpers (--local-only, --add-game, --remove-game, --list-games).
+- Safe chronological merging (schedule.json > IG announcement > IG schedule summary > existing HTML)
+  so future games are never accidentally dropped on partial Instagram responses.
+- Dynamic schedule heading/subtitle/link updates, dynamic season/price/standings/results parsing,
+  and structured active_games output in instagram_state.json for the WhatsApp bot.
 """
 
 import argparse
@@ -15,9 +22,19 @@ import os
 import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
 
-import instaloader
-import requests
+try:
+    import requests  # type: ignore
+except ImportError:  # pragma: no cover - stdlib fallback for local-only environments
+    requests = None
+
+try:
+    import instaloader  # type: ignore
+except ImportError:  # pragma: no cover - optional when running local-only or unit tests
+    instaloader = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,6 +45,12 @@ logger = logging.getLogger("sync_instagram")
 
 PROFILE_USERNAME = "action_kinoquiz_krg"
 DEFAULT_LIMIT = 12
+DEFAULT_SEASON = "Сезон 02"
+DEFAULT_TIME = "19:30"
+DEFAULT_PRICE = "3 000 ₸"
+IG_WEB_APP_ID = "936619743392459"
+ALERT_COOLDOWN_HOURS = 24
+
 USER_AGENT_FALLBACK = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -65,15 +88,62 @@ EN_MONTHS_MAP = {
     "september": 9, "october": 10, "november": 11, "december": 12,
 }
 
+KNOWN_TEAMS_LEAGUE = {
+    "днк": "jedi",
+    "heavy mental": "jedi",
+    "неудержимые белки": "jedi",
+    "ошиблись дверью": "jedi",
+    "серпом по зайцам": "jedi",
+    "лё шифр": "jedi",
+    "ле шифр": "jedi",
+    "malubulul": "padawan",
+    "toxic dream team": "padawan",
+    "общий котёл": "padawan",
+    "общий котел": "padawan",
+}
+
+SOURCE_PRIORITY = {
+    "existing_html": 1,
+    "schedule_summary": 2,
+    "announcement": 3,
+    "schedule_json": 4,
+}
+
+
+# ---------------------------------------------------------------------------
+# Date, text & metadata helpers
+# ---------------------------------------------------------------------------
 
 def parse_game_date_parts(date_str: str, now_krg: Optional[datetime] = None) -> Optional[Tuple[int, int, int]]:
-    """Parses Russian/numeric date string (e.g. '01 декабря', '1 декабрь', '01.12') -> (year, month, day)."""
+    """Parses ISO ('2027-01-12'), Russian ('01 декабря', '12 янв'), or numeric ('01.12', '12/01') -> (year, month, day)."""
     if not date_str:
         return None
     if now_krg is None:
         now_krg = datetime.now(KRG_TZ)
 
-    text_lower = date_str.lower()
+    text_clean = date_str.strip()
+
+    # ISO YYYY-MM-DD
+    m_iso = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", text_clean)
+    if m_iso:
+        y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        try:
+            datetime(y, mo, d)
+            return (y, mo, d)
+        except ValueError:
+            return None
+
+    # Full DD.MM.YYYY
+    m_full = re.search(r"\b(\d{1,2})[\./](\d{1,2})[\./](\d{4})\b", text_clean)
+    if m_full:
+        d, mo, y = int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))
+        try:
+            datetime(y, mo, d)
+            return (y, mo, d)
+        except ValueError:
+            return None
+
+    text_lower = text_clean.lower()
     day = None
     month = None
 
@@ -85,7 +155,7 @@ def parse_game_date_parts(date_str: str, now_krg: Optional[datetime] = None) -> 
             month = RU_MONTHS_MAP[month_abbr]
 
     if day is None or month is None:
-        m2 = re.search(r"(\d{1,2})[\./](\d{1,2})", text_lower)
+        m2 = re.search(r"(?<!\d)(\d{1,2})[\./](\d{1,2})(?!\d)", text_lower)
         if m2:
             day = int(m2.group(1))
             month = int(m2.group(2))
@@ -94,19 +164,29 @@ def parse_game_date_parts(date_str: str, now_krg: Optional[datetime] = None) -> 
         return None
 
     year = now_krg.year
-    # Year rollover: e.g., in Dec, a Jan/Feb game belongs to next year
+    # Year rollover: e.g., in Nov/Dec, a Jan/Feb game belongs to next year; in Jan/Feb, Nov/Dec belongs to previous year.
     if now_krg.month >= 11 and month <= 2:
         year += 1
     elif now_krg.month <= 2 and month >= 11:
         year -= 1
+
+    try:
+        datetime(year, month, day)
+    except ValueError:
+        return None
     return (year, month, day)
 
 
-def parse_game_cutoff_datetime(date_str: str, now_krg: Optional[datetime] = None) -> datetime:
+def parse_game_cutoff_datetime(
+    date_str: str,
+    now_krg: Optional[datetime] = None,
+    date_key: Optional[str] = None,
+) -> datetime:
     """Returns cutoff datetime (22:00 KRG time on game day) for expiration filtering."""
-    parts = parse_game_date_parts(date_str, now_krg=now_krg)
+    parts = parse_game_date_parts(date_key, now_krg=now_krg) if date_key else None
     if not parts:
-        # Unparseable date: treat as expired so stale posts don't stick forever
+        parts = parse_game_date_parts(date_str, now_krg=now_krg)
+    if not parts:
         return datetime(2020, 1, 1, 22, 0, 0, tzinfo=KRG_TZ)
     year, month, day = parts
     return datetime(year, month, day, 22, 0, 0, tzinfo=KRG_TZ)
@@ -126,8 +206,150 @@ def parse_accessibility_date(acc_caption: str) -> datetime:
     return datetime.now(timezone.utc)
 
 
-def create_instaloader_context() -> instaloader.Instaloader:
+def extract_price(text: str, default: str = DEFAULT_PRICE) -> str:
+    """Extracts ticket price from caption text (e.g. '3 500 ₸' or '3000 тг')."""
+    if not text:
+        return default
+    m = re.search(r"(\d[\d\s]{2,6})\s*(?:₸|тг|тенге)", text, re.IGNORECASE)
+    if m:
+        digits = re.sub(r"\s+", "", m.group(1))
+        if digits.isdigit() and 500 <= int(digits) <= 50000:
+            val = int(digits)
+            formatted = f"{val:,}".replace(",", " ")
+            return f"{formatted} ₸"
+    return default
+
+
+def extract_season_label(text: str, default: str = DEFAULT_SEASON) -> str:
+    """Extracts season label (e.g., 'Сезон 03') from text, falling back to default."""
+    if not text:
+        return default
+    m = re.search(r"(?:сезон\s*0?(\d+)|s0?(\d+)\s*e0?\d+|(\d+)\s*-?\s*(?:го|й)?\s*сезон)", text, re.IGNORECASE)
+    if m:
+        num_str = next((g for g in m.groups() if g), None)
+        if num_str and num_str.isdigit():
+            return f"Сезон {int(num_str):02d}"
+    return default
+
+
+def pluralize_ru(count: int, one: str, few: str, many: str) -> str:
+    """Russian pluralization helper."""
+    n = abs(count) % 100
+    if 11 <= n <= 19:
+        return many
+    rem = n % 10
+    if rem == 1:
+        return one
+    if 2 <= rem <= 4:
+        return few
+    return many
+
+
+# ---------------------------------------------------------------------------
+# HTTP & Instagram multi-strategy fetching + Telegram failure alerts
+# ---------------------------------------------------------------------------
+
+def _http_get_json(url: str, headers: Dict[str, str], cookies: Optional[Dict[str, str]] = None, timeout: int = 15) -> Tuple[int, Optional[Dict[str, Any]], str]:
+    """Performs HTTP GET returning (status_code, json_or_none, error_text)."""
+    if requests is not None:
+        try:
+            resp = requests.get(url, headers=headers, cookies=cookies, timeout=timeout, allow_redirects=False)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("Location", "")
+                return resp.status_code, None, f"Redirected ({resp.status_code}) to {loc}"
+            if resp.status_code != 200:
+                return resp.status_code, None, f"HTTP {resp.status_code}"
+            return 200, resp.json(), ""
+        except Exception as exc:
+            return 0, None, str(exc)
+
+    req_headers = dict(headers)
+    if cookies:
+        req_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items() if v)
+    req = urllib.request.Request(url, headers=req_headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read().decode("utf-8", errors="replace")
+            if status != 200:
+                return status, None, f"HTTP {status}"
+            return 200, json.loads(body), ""
+    except urllib.error.HTTPError as exc:
+        return exc.code, None, f"HTTP {exc.code}"
+    except Exception as exc:
+        return 0, None, str(exc)
+
+
+def _parse_web_profile_info_payload(payload: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
+    """Extracts normalized timeline posts from Instagram web_profile_info JSON payload."""
+    user = (payload or {}).get("data", {}).get("user") or {}
+    media = user.get("edge_owner_to_timeline_media") or {}
+    edges = media.get("edges") or []
+
+    posts: List[Dict[str, Any]] = []
+    for idx, edge in enumerate(edges[:limit]):
+        node = edge.get("node") or {}
+        code = node.get("shortcode") or node.get("code")
+        if not code:
+            continue
+
+        caption_text = ""
+        cap_edges = (node.get("edge_media_to_caption") or {}).get("edges") or []
+        if cap_edges and isinstance(cap_edges[0], dict):
+            caption_text = (cap_edges[0].get("node") or {}).get("text") or ""
+        elif isinstance(node.get("caption"), dict):
+            caption_text = node["caption"].get("text") or ""
+
+        acc_caption = node.get("accessibility_caption") or ""
+        taken_ts = node.get("taken_at_timestamp") or node.get("taken_at")
+        if taken_ts:
+            post_dt = datetime.fromtimestamp(int(taken_ts), tz=timezone.utc)
+        else:
+            post_dt = parse_accessibility_date(acc_caption)
+
+        posts.append({
+            "index": idx,
+            "code": code,
+            "typename": node.get("__typename", "GraphImage"),
+            "caption": caption_text,
+            "accessibility_caption": acc_caption,
+            "display_uri": node.get("display_url") or node.get("display_uri") or "",
+            "date_utc": post_dt,
+        })
+    return posts
+
+
+def _fetch_via_web_profile_info(limit: int, session_id: Optional[str] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Fetches recent posts via Instagram's public web_profile_info endpoint."""
+    url = f"https://i.instagram.com/api/v1/users/web_profile_info/?username={PROFILE_USERNAME}"
+    headers = {
+        "User-Agent": USER_AGENT_FALLBACK,
+        "Accept": "*/*",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
+        "X-IG-App-ID": IG_WEB_APP_ID,
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": f"https://www.instagram.com/{PROFILE_USERNAME}/",
+    }
+    cookies = {"sessionid": session_id} if session_id else None
+    status, payload, err = _http_get_json(url, headers=headers, cookies=cookies, timeout=15)
+
+    if status == 200 and isinstance(payload, dict):
+        posts = _parse_web_profile_info_payload(payload, limit=limit)
+        if posts:
+            return posts, {"ok": True, "session_expired": False, "error": None}
+        return [], {"ok": False, "session_expired": False, "error": "Empty timeline in web_profile_info"}
+
+    err_lower = (err or "").lower()
+    session_expired = bool(
+        session_id and (status in (301, 302, 401, 403) or "login" in err_lower or "checkpoint" in err_lower)
+    )
+    return [], {"ok": False, "session_expired": session_expired, "error": err or f"HTTP {status}"}
+
+
+def create_instaloader_context(use_session: bool = True):
     """Initializes Instaloader with defensive settings and optional sessionid."""
+    if instaloader is None:
+        return None
     L = instaloader.Instaloader(
         max_connection_attempts=1,
         fatal_status_codes=[401, 429],
@@ -140,27 +362,24 @@ def create_instaloader_context() -> instaloader.Instaloader:
         save_metadata=False,
         compress_json=False,
     )
-    session_id = os.environ.get("INSTAGRAM_SESSIONID")
+    session_id = os.environ.get("INSTAGRAM_SESSIONID") if use_session else None
     if session_id:
         logger.info("Using INSTAGRAM_SESSIONID from environment")
         L.context._session.cookies.set("sessionid", session_id, domain=".instagram.com")
     return L
 
 
-def fetch_timeline_posts(L: instaloader.Instaloader, limit: int = DEFAULT_LIMIT) -> List[Dict[str, Any]]:
-    """
-    Fetches recent timeline posts in ONE request via embedded page data.
-    Never calls Post.from_shortcode() or Profile._obtain_metadata(), which Instagram rate-limits/blocks.
-    """
+def _fetch_via_instaloader(L, limit: int) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Fetches recent timeline posts via Instaloader get_page_data."""
+    if L is None:
+        return [], {"ok": False, "session_expired": False, "error": "instaloader not installed"}
     try:
         page = L.context.get_page_data(f"{PROFILE_USERNAME}/")
     except Exception as exc:
-        msg = str(exc).lower()
-        if any(tok in msg for tok in ("429", "too many requests", "checkpoint", "401", "login")):
-            logger.warning("Instagram blocked/rate-limited page fetch: %s. Falling back to local expiration check.", exc)
-            return []
-        logger.error("Error fetching Instagram page data: %s", exc)
-        return []
+        msg = str(exc)
+        msg_lower = msg.lower()
+        session_expired = any(tok in msg_lower for tok in ("login", "401", "checkpoint", "redirected"))
+        return [], {"ok": False, "session_expired": session_expired, "error": msg}
 
     edges = []
     for item in page:
@@ -196,9 +415,199 @@ def fetch_timeline_posts(L: instaloader.Instaloader, limit: int = DEFAULT_LIMIT)
             "date_utc": post_dt,
         })
 
-    logger.info("Retrieved %d posts from timeline for @%s", len(posts_data), PROFILE_USERNAME)
-    return posts_data
+    if not posts_data:
+        return [], {"ok": False, "session_expired": False, "error": "Empty timeline in get_page_data"}
+    return posts_data, {"ok": True, "session_expired": False, "error": None}
 
+
+def fetch_timeline_posts(
+    L=None,
+    limit: int = DEFAULT_LIMIT,
+    session_id: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Multi-strategy Instagram timeline fetch:
+    1. web_profile_info API with sessionid (if present)
+    2. web_profile_info API anonymous (fallback if expired sessionid triggered login redirect)
+    3. Instaloader get_page_data with sessionid (if present)
+    4. Instaloader get_page_data anonymous
+    """
+    if session_id is None:
+        session_id = os.environ.get("INSTAGRAM_SESSIONID") or ""
+    session_id = session_id.strip() or None
+
+    errors: List[str] = []
+    saw_session_expired = False
+
+    # Strategy 1: web_profile_info (authenticated if session_id provided)
+    if session_id:
+        posts, meta = _fetch_via_web_profile_info(limit=limit, session_id=session_id)
+        if posts:
+            logger.info("Retrieved %d posts via web_profile_info (session) for @%s", len(posts), PROFILE_USERNAME)
+            return posts, {"ok": True, "method": "web_profile_info_session", "session_expired": False, "error": None}
+        if meta.get("session_expired"):
+            saw_session_expired = True
+            logger.warning("INSTAGRAM_SESSIONID appears expired/invalid on web_profile_info: %s", meta.get("error"))
+        if meta.get("error"):
+            errors.append(f"web_profile_info(session): {meta['error']}")
+
+    # Strategy 2: web_profile_info (anonymous)
+    posts, meta = _fetch_via_web_profile_info(limit=limit, session_id=None)
+    if posts:
+        logger.info("Retrieved %d posts via web_profile_info (anonymous) for @%s", len(posts), PROFILE_USERNAME)
+        return posts, {
+            "ok": True,
+            "method": "web_profile_info_anon",
+            "session_expired": saw_session_expired,
+            "error": None,
+        }
+    if meta.get("error"):
+        errors.append(f"web_profile_info(anon): {meta['error']}")
+
+    # Strategy 3: Instaloader (using provided L or session context)
+    if L is not None or (instaloader is not None and session_id):
+        ctx = L if L is not None else create_instaloader_context(use_session=True)
+        posts, meta = _fetch_via_instaloader(ctx, limit=limit)
+        if posts:
+            logger.info("Retrieved %d posts via instaloader for @%s", len(posts), PROFILE_USERNAME)
+            return posts, {"ok": True, "method": "instaloader_session", "session_expired": False, "error": None}
+        if meta.get("session_expired") and session_id:
+            saw_session_expired = True
+        if meta.get("error"):
+            errors.append(f"instaloader(session): {meta['error']}")
+
+    # Strategy 4: Instaloader anonymous (when session failed or no L provided)
+    if instaloader is not None:
+        anon_ctx = create_instaloader_context(use_session=False)
+        posts, meta = _fetch_via_instaloader(anon_ctx, limit=limit)
+        if posts:
+            logger.info("Retrieved %d posts via instaloader (anonymous) for @%s", len(posts), PROFILE_USERNAME)
+            return posts, {
+                "ok": True,
+                "method": "instaloader_anon",
+                "session_expired": saw_session_expired,
+                "error": None,
+            }
+        if meta.get("error"):
+            errors.append(f"instaloader(anon): {meta['error']}")
+
+    combined_error = "; ".join(errors) or "Instagram unavailable"
+    logger.warning("All Instagram fetch strategies failed: %s", combined_error)
+    return [], {
+        "ok": False,
+        "method": "failed",
+        "session_expired": saw_session_expired,
+        "error": combined_error,
+    }
+
+
+def send_telegram_alert(message_html: str) -> bool:
+    """Sends an HTML alert message to Telegram if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are configured."""
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    if not token or not chat_id:
+        return False
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+        "text": message_html,
+    }
+    try:
+        if requests is not None:
+            resp = requests.post(url, json=payload, timeout=10)
+            return resp.status_code == 200
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return getattr(resp, "status", 200) == 200
+    except Exception as exc:
+        logger.warning("Failed to send Telegram alert: %s", exc)
+        return False
+
+
+def maybe_notify_sync_health(
+    state: Dict[str, Any],
+    fetch_meta: Dict[str, Any],
+    now_utc: datetime,
+    dry_run: bool = False,
+) -> bool:
+    """
+    Tracks consecutive Instagram sync failures in state and sends a throttled Telegram alert
+    (at most once per ALERT_COOLDOWN_HOURS) when Instagram fails or INSTAGRAM_SESSIONID expires.
+    Returns True if an alert was sent.
+    """
+    if fetch_meta.get("method") == "skipped":
+        return False
+
+    alert_sent = False
+    had_prior_alert = bool(state.get("last_ig_alert_utc"))
+
+    if fetch_meta.get("ok") and not fetch_meta.get("session_expired"):
+        if state.get("instagram_fetch_failures", 0) > 0 and had_prior_alert and not dry_run:
+            send_telegram_alert(
+                "✅ <b>Автосинхронизация Instagram восстановлена!</b>\n\n"
+                f"Профиль @{PROFILE_USERNAME} снова успешно читается (метод: <code>{html.escape(str(fetch_meta.get('method')))}</code>)."
+            )
+            alert_sent = True
+        state["instagram_fetch_failures"] = 0
+        state["last_ig_error"] = None
+        state["last_ig_alert_utc"] = None
+        return alert_sent
+
+    # Either total failure or session_expired warning
+    if not fetch_meta.get("ok"):
+        state["instagram_fetch_failures"] = int(state.get("instagram_fetch_failures") or 0) + 1
+        state["last_ig_error"] = fetch_meta.get("error")
+
+    should_alert = False
+    last_alert_raw = state.get("last_ig_alert_utc")
+    if not last_alert_raw:
+        should_alert = True
+    else:
+        try:
+            last_dt = datetime.fromisoformat(last_alert_raw)
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            if (now_utc - last_dt) >= timedelta(hours=ALERT_COOLDOWN_HOURS):
+                should_alert = True
+        except ValueError:
+            should_alert = True
+
+    if should_alert and not dry_run:
+        if fetch_meta.get("session_expired") and fetch_meta.get("ok"):
+            msg = (
+                "⚠️ <b>INSTAGRAM_SESSIONID протух</b>\n\n"
+                f"Синхронизация с @{PROFILE_USERNAME} сработала через анонимный fallback, но cookie-сессия устарела.\n"
+                "Обновите секрет <code>INSTAGRAM_SESSIONID</code> в GitHub Actions Secrets."
+            )
+        else:
+            reason = (
+                "сессия <code>INSTAGRAM_SESSIONID</code> истекла или заблокирована"
+                if fetch_meta.get("session_expired")
+                else "Instagram ограничил доступ с IP GitHub Actions"
+            )
+            err_snip = html.escape(str(fetch_meta.get("error") or "unknown")[:240])
+            msg = (
+                "🚨 <b>Автосинхронизация расписания с Instagram не работает</b>\n\n"
+                f"Причина: {reason}.\n"
+                f"Попыток подряд: <b>{state.get('instagram_fetch_failures', 1)}</b>\n"
+                f"Ошибка: <code>{err_snip}</code>\n\n"
+                "💡 <b>Что делать:</b> обновите <code>INSTAGRAM_SESSIONID</code> в GitHub Secrets "
+                "или добавьте игры вручную в <code>schedule.json</code>."
+            )
+        if send_telegram_alert(msg):
+            state["last_ig_alert_utc"] = now_utc.isoformat()
+            alert_sent = True
+
+    return alert_sent
+
+
+# ---------------------------------------------------------------------------
+# Media & Post Classification / Parsing
+# ---------------------------------------------------------------------------
 
 def download_media(url: str, dest_path: str, user_agent: str) -> bool:
     """Downloads image file from URL to dest_path if not already present."""
@@ -208,16 +617,24 @@ def download_media(url: str, dest_path: str, user_agent: str) -> bool:
         return False
 
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    headers = {"User-Agent": user_agent or USER_AGENT_FALLBACK}
     try:
-        headers = {"User-Agent": user_agent or USER_AGENT_FALLBACK}
-        resp = requests.get(url, headers=headers, timeout=20)
-        if resp.status_code == 200 and len(resp.content) > 500:
-            if resp.content.startswith(b"\xff\xd8") or resp.content.startswith(b"\x89PNG") or resp.content.startswith(b"RIFF"):
+        if requests is not None:
+            resp = requests.get(url, headers=headers, timeout=20)
+            status = resp.status_code
+            content = resp.content
+        else:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                status = getattr(resp, "status", 200)
+                content = resp.read()
+        if status == 200 and len(content) > 500:
+            if content.startswith(b"\xff\xd8") or content.startswith(b"\x89PNG") or content.startswith(b"RIFF"):
                 with open(dest_path, "wb") as f:
-                    f.write(resp.content)
-                logger.info("Downloaded media to %s (%d bytes)", dest_path, len(resp.content))
+                    f.write(content)
+                logger.info("Downloaded media to %s (%d bytes)", dest_path, len(content))
                 return True
-        logger.warning("Download failed for %s: HTTP %s", url, resp.status_code)
+        logger.warning("Download failed for %s: HTTP %s", url, status)
     except Exception as exc:
         logger.warning("Download exception for %s: %s", url, exc)
     return False
@@ -226,11 +643,11 @@ def download_media(url: str, dest_path: str, user_agent: str) -> bool:
 def classify_post(caption: str) -> str:
     """Deterministically classifies post into SCHEDULE_SUMMARY, ANNOUNCEMENT, RESULTS, STANDINGS, or OTHER."""
     c_lower = (caption or "").lower()
-    if c_lower.startswith("итоги") or "итоги s0" in c_lower or "итоги квиза" in c_lower:
+    if c_lower.startswith("итоги") or "итоги s0" in c_lower or "итоги квиза" in c_lower or "итоги игр" in c_lower:
         return "RESULTS"
-    if "сезонная таблица" in c_lower or "сезон в самом разгаре" in c_lower:
+    if "сезонная таблица" in c_lower or "сезон в самом разгаре" in c_lower or "турнирная таблица" in c_lower:
         return "STANDINGS"
-    if "расписание на" in c_lower:
+    if "расписание на" in c_lower or "афиша на" in c_lower or "расписание игр" in c_lower:
         return "SCHEDULE_SUMMARY"
     if any(marker in caption for marker in ["🎬", "⏱️", "📍", "💰", "КИНОМАРАФОН", "Спецвыпуск", "игра сезона"]) or "19:30" in caption:
         return "ANNOUNCEMENT"
@@ -239,27 +656,54 @@ def classify_post(caption: str) -> str:
     return "OTHER"
 
 
-def pick_clean_art_for_game(text: str) -> str:
-    """Returns a cohesive text-free cinema artwork path matching the game theme."""
+def pick_curated_art_for_game(text: str) -> Optional[str]:
+    """Returns a curated text-free artwork path if the game matches a known artwork, else None."""
     t = (text or "").lower()
-    if "гарри поттер" in t or "хогвартс" in t or "гп" in t:
+    if "гарри поттер" in t or "хогвартс" in t or re.search(r"\bгп\b", t):
         return "assets/images/art-dec01-magic.jpg"
     if "superaction" in t or "обо вс" in t:
         return "assets/images/art-dec15-superaction.jpg"
     if "новогод" in t or "новый год" in t:
         return "assets/images/art-dec29-newyear.jpg"
-    if "эпизод 07" in t or "e07" in t or "седьм" in t:
+    if re.search(r"(?:s0?2\s*e0?7|эпизод\s*0?7|седьм[а-я]+\s+игр)", t):
         return "assets/images/art-dec22-s02e07.jpg"
-    return "assets/images/art-dec08-s02e06.jpg"
+    if re.search(r"(?:s0?2\s*e0?6|эпизод\s*0?6|шест[а-я]+\s+игр)", t):
+        return "assets/images/art-dec08-s02e06.jpg"
+    return None
 
 
-def infer_title_tag_category(text: str, fallback_title: str = "Новый выпуск Сезона 02") -> Tuple[str, str, str]:
+def pick_clean_art_for_game(text: str, downloaded_rel_path: Optional[str] = None, site_dir: Optional[str] = None) -> str:
+    """
+    Resolves card artwork:
+    1. Curated local artwork if theme matches.
+    2. Downloaded Instagram poster if available on disk.
+    3. Brand emblem fallback (never mislabels unrelated future themes with December's S02E06 art).
+    """
+    curated = pick_curated_art_for_game(text)
+    if curated:
+        if not site_dir or os.path.exists(os.path.join(site_dir, curated)):
+            return curated
+
+    if downloaded_rel_path:
+        if not site_dir or os.path.exists(os.path.join(site_dir, downloaded_rel_path)):
+            return downloaded_rel_path
+
+    return "assets/images/logo-hd.png?v=2"
+
+
+def infer_title_tag_category(
+    text: str,
+    fallback_title: str = "Новый выпуск ACTION Киноквиз",
+    default_season: str = DEFAULT_SEASON,
+) -> Tuple[str, str, str]:
     """Determines clean display title, season tag, and filter category from Russian caption text."""
     t_lower = (text or "").lower()
-    if "гарри поттер" in t_lower or "хогвартс" in t_lower or "гп" in t_lower:
+    season_label = extract_season_label(text, default=default_season)
+
+    if "гарри поттер" in t_lower or "хогвартс" in t_lower or re.search(r"\bгп\b", t_lower):
         return ("Вселенная Гарри Поттера", "Тематический спецвыпуск · Квиз-квест", "special")
     if "киномарафон" in t_lower or "100 вопросов" in t_lower:
-        return ("Киномарафон: 100 вопросов", "Сезон 02 · Большая киноигра", "season")
+        return ("Киномарафон: 100 вопросов", f"{season_label} · Большая киноигра", "season")
     if "аниме" in t_lower:
         return ("Культовые Аниме", "Тематический спецвыпуск", "anime")
     if "сумерк" in t_lower:
@@ -268,36 +712,69 @@ def infer_title_tag_category(text: str, fallback_title: str = "Новый вып
         return ("Новогодний Киноквиз", "Праздничный спецвыпуск", "special")
     if "superaction" in t_lower or "обо вс" in t_lower:
         return ("Superaction: Обо всём", "Спецформат · Все темы сразу", "special")
-    ep_match = re.search(r"(?:s0?(\d)\s*e0?(\d+))", t_lower)
+    if "марвел" in t_lower or "marvel" in t_lower:
+        return ("Вселенная Marvel", "Тематический спецвыпуск", "franchise")
+    if "властелин колец" in t_lower or "средизем" in t_lower:
+        return ("Властелин колец", "Тематический спецвыпуск", "franchise")
+    if "сериал" in t_lower and "игр" not in t_lower[:20]:
+        return (fallback_title or "Культовые сериалы", "Тематический спецвыпуск", "special")
+
+    ep_match = re.search(r"(?:s0?(\d+)\s*e0?(\d+))", t_lower)
     if ep_match:
         s_num, e_num = int(ep_match.group(1)), int(ep_match.group(2))
-        return (f"Сезон {s_num:02d} · Эпизод {e_num:02d}", f"Сезон {s_num:02d} · Игровой выпуск", "season")
-    return (fallback_title, "Сезон 02 · Ближайшая игра", "season")
+        return (f"Сезон {s_num:02d} · Эпизод {e_num:02d}", f"Сезон {s_num:02d} · Игровой выпуск [S{s_num:02d} E{e_num:02d}]", "season")
+
+    ep_ru_match = re.search(r"сезон\s*0?(\d+)[^\d]{1,12}эпизод\s*0?(\d+)", t_lower)
+    if ep_ru_match:
+        s_num, e_num = int(ep_ru_match.group(1)), int(ep_ru_match.group(2))
+        return (f"Сезон {s_num:02d} · Эпизод {e_num:02d}", f"Сезон {s_num:02d} · Игровой выпуск [S{s_num:02d} E{e_num:02d}]", "season")
+
+    if "спецвыпуск" in t_lower or "специгра" in t_lower or "тематическ" in t_lower:
+        return (fallback_title, "Тематический спецвыпуск", "special")
+
+    return (fallback_title, f"{season_label} · Ближайшая игра", "season")
 
 
-def parse_announcement_item(item: Dict[str, Any], site_dir: str, user_agent: str, now_krg: datetime) -> Dict[str, Any]:
-    """Parses an announcement timeline item directly from get_page_data node."""
+def parse_announcement_item(
+    item: Dict[str, Any],
+    site_dir: str,
+    user_agent: str,
+    now_krg: datetime,
+    default_season: str = DEFAULT_SEASON,
+) -> Dict[str, Any]:
+    """Parses an announcement timeline item directly from Instagram node."""
     code = item["code"]
     caption = item.get("caption") or ""
     post_date: datetime = item["date_utc"]
     lines = [line.strip() for line in caption.split("\n") if line.strip()]
 
-    time_str = "19:30"
+    time_str = DEFAULT_TIME
     raw_date = ""
     for line in lines:
-        if "⏱" in line or "19:30" in line or "19:00" in line or "20:00" in line:
-            cleaned = re.sub(r"[⏱️🕒⏰📅]+", "", line).strip()
+        if any(tok in line for tok in ("⏱", "📅", "🗓", "19:30", "19:00", "20:00", "18:30")):
+            cleaned = re.sub(r"[⏱️🕒⏰📅🗓]+", "", line).strip()
+            m_time = re.search(r"\b(\d{1,2}:\d{2})\b", cleaned)
+            if m_time:
+                time_str = m_time.group(1)
             parts = [p.strip() for p in re.split(r"[|·]", cleaned) if p.strip()]
-            if parts:
-                raw_date = parts[0]
-            if len(parts) > 1 and re.search(r"\d{1,2}:\d{2}", parts[1]):
-                time_str = re.search(r"\d{1,2}:\d{2}", parts[1]).group(0)
-            break
+            for part in parts:
+                if parse_game_date_parts(part, now_krg=now_krg):
+                    raw_date = part
+                    break
+            if raw_date:
+                break
 
     if not raw_date:
-        m = re.search(r"(\d{1,2}\s+(?:январ[яь]|феврал[яь]|март[а]?|апрел[яь]|ма[яй]|июн[яь]|июл[яь]|август[а]?|сентябр[яь]|октябр[яь]|ноябр[яь]|декабр[яь]))", caption.lower())
+        m = re.search(
+            r"(\d{1,2}\s+(?:январ[яь]|феврал[яь]|март[а]?|апрел[яь]|ма[яй]|июн[яь]|июл[яь]|август[а]?|сентябр[яь]|октябр[яь]|ноябр[яь]|декабр[яь]))",
+            caption.lower(),
+        )
         if m:
             raw_date = m.group(1)
+        else:
+            m_num = re.search(r"\b(\d{1,2}\.\d{1,2}(?:\.\d{4})?)\b", caption)
+            if m_num:
+                raw_date = m_num.group(1)
 
     date_parts = parse_game_date_parts(raw_date, now_krg=now_krg)
     if date_parts:
@@ -315,29 +792,34 @@ def parse_announcement_item(item: Dict[str, Any], site_dir: str, user_agent: str
         date_short = f"{post_date.day:02d}.{post_date.month:02d}"
         date_key = f"{post_date.year:04d}-{post_date.month:02d}-{post_date.day:02d}"
 
-    fallback_title = re.sub(r"[^\w\s«»\"'—:-]", "", lines[0]).strip()[:50] if lines else "Новый выпуск Сезона 02"
-    title, tag, category = infer_title_tag_category(caption, fallback_title=fallback_title)
+    fallback_title = re.sub(r"[^\w\s«»\"'—:.-]", "", lines[0]).strip()[:56] if lines else f"Новый выпуск {default_season}"
+    season_label = extract_season_label(caption, default=default_season)
+    title, tag, category = infer_title_tag_category(caption, fallback_title=fallback_title, default_season=season_label)
+    price = extract_price(caption, default=DEFAULT_PRICE)
 
-    # Extract concise Russian description (skipping logistics/registration boilerplate)
     desc = "Нестандартные раунды, любимые кадры и драйв большого кинобаттла. Собирай команду от 2 до 10 человек или приходи один!"
-    skip_tokens = ("⏱", "📍", "💰", "стоимость", "регистрац", "p.s.", "листайте", "бронируйте", "19:30")
+    skip_tokens = ("⏱", "📍", "💰", "стоимость", "регистрац", "p.s.", "листайте", "бронируйте", "19:30", "19:00", "20:00")
     desc_candidates = [
         ln for ln in lines
         if len(ln) >= 35 and not any(tok in ln.lower() for tok in skip_tokens)
     ]
     if desc_candidates:
-        # Prefer the second descriptive paragraph if first is just greeting/title
         picked = desc_candidates[1] if len(desc_candidates) > 1 and len(desc_candidates[0]) < 80 else desc_candidates[0]
         desc = re.sub(r"\s+", " ", picked).strip()
 
-    # Archive the original Instagram poster locally, but render clean text-free cinema artwork on the site cards
-    archive_abs = os.path.join(site_dir, f"assets/images/poster-{post_date.strftime('%Y%m%d')}-{code}.jpg")
-    download_media(item.get("display_uri", ""), archive_abs, user_agent)
-    image_rel_path = pick_clean_art_for_game(f"{title} {caption}")
+    curated_art = pick_curated_art_for_game(f"{title} {caption}")
+    downloaded_rel = None
+    if not curated_art and item.get("display_uri"):
+        rel_path = f"assets/images/poster-{post_date.strftime('%Y%m%d')}-{code}.jpg"
+        abs_path = os.path.join(site_dir, rel_path)
+        if download_media(item.get("display_uri", ""), abs_path, user_agent):
+            downloaded_rel = rel_path
+    image_rel_path = pick_clean_art_for_game(f"{title} {caption}", downloaded_rel_path=downloaded_rel, site_dir=site_dir)
 
     return {
         "shortcode": code,
         "source": "announcement",
+        "season": season_label,
         "date_key": date_key,
         "date_utc": post_date.isoformat(),
         "date_str": date_str,
@@ -348,40 +830,43 @@ def parse_announcement_item(item: Dict[str, Any], site_dir: str, user_agent: str
         "title": title,
         "tag": tag,
         "category": category,
-        "price": "3 000 ₸",
+        "price": price,
         "desc": desc,
         "image_path": image_rel_path,
         "data_game": f"{title} ({date_short} в {time_str})",
     }
 
 
-def parse_schedule_summary_item(item: Dict[str, Any], site_dir: str, user_agent: str, now_krg: datetime) -> List[Dict[str, Any]]:
-    """Parses multi-game monthly schedule posts (e.g., 'Расписание на декабрь')."""
+def parse_schedule_summary_item(
+    item: Dict[str, Any],
+    site_dir: str,
+    user_agent: str,
+    now_krg: datetime,
+    default_season: str = DEFAULT_SEASON,
+) -> List[Dict[str, Any]]:
+    """Parses multi-game monthly schedule posts (e.g., 'Расписание на январь')."""
     code = item["code"]
     caption = item.get("caption") or ""
     post_date: datetime = item["date_utc"]
     lines = [line.strip() for line in caption.split("\n") if line.strip()]
-
-    # Download the monthly summary poster for archive, but use crisp ACTION emblem on individual summary cards
-    # until each game's dedicated poster announcement is published.
-    summary_img_abs = os.path.join(site_dir, f"assets/images/poster-{post_date.strftime('%Y%m%d')}-{code}.jpg")
-    download_media(item.get("display_uri", ""), summary_img_abs, user_agent)
-    image_rel_path = "assets/images/logo-hd.png?v=2"
+    season_label = extract_season_label(caption, default=default_season)
+    default_price = extract_price(caption, default=DEFAULT_PRICE)
 
     games: List[Dict[str, Any]] = []
     date_line_re = re.compile(
-        r"(\d{1,2})\s+(январ[яь]|феврал[яь]|март[а]?|апрел[яь]|ма[яй]|июн[яь]|июл[яь]|август[а]?|сентябр[яь]|октябр[яь]|ноябр[яь]|декабр[яь])\s*[—–-]\s*(.+)",
+        r"(?:(\d{1,2})\s+(январ[яь]|феврал[яь]|март[а]?|апрел[яь]|ма[яй]|июн[яь]|июл[яь]|август[а]?|сентябр[яь]|октябр[яь]|ноябр[яь]|декабр[яь])|(\d{1,2}[\./]\d{1,2}))(?:\s*\([^)]*\))?\s*[—–\-:]\s*(.+)",
         re.IGNORECASE,
     )
     for line in lines:
         m = date_line_re.search(line)
         if not m:
             continue
-        raw_date = f"{m.group(1)} {m.group(2)}"
-        raw_desc = m.group(3).strip()
+        raw_date = f"{m.group(1)} {m.group(2)}" if m.group(1) else m.group(3)
+        raw_desc = m.group(4).strip()
         date_parts = parse_game_date_parts(raw_date, now_krg=now_krg)
         if not date_parts:
             continue
+
         y, mo, d = date_parts
         dt_game = datetime(y, mo, d, tzinfo=KRG_TZ)
         day_name = DAYS_RU.get(dt_game.weekday(), "ВТ")
@@ -390,71 +875,89 @@ def parse_schedule_summary_item(item: Dict[str, Any], site_dir: str, user_agent:
         date_short = f"{d:02d}.{mo:02d}"
         date_key = f"{y:04d}-{mo:02d}-{d:02d}"
 
-        clean_desc_title = re.sub(r"[🪄🦊🎬🍿⚡️🔥🎃🎄✨🧩]+", "", raw_desc).strip()
-        title, tag, category = infer_title_tag_category(raw_desc, fallback_title=clean_desc_title[:56] or "Выпуск Сезона 02")
+        m_time = re.search(r"\b(\d{1,2}:\d{2})\b", raw_desc)
+        time_str = m_time.group(1) if m_time else DEFAULT_TIME
+
+        clean_desc_title = re.sub(r"[🪄🦊🎬🍿⚡️🔥🎃🎄✨🧩❄️⭐🎯🏆]+", "", raw_desc).strip()
+        clean_desc_title = re.sub(r"\s*\(?\s*в?\s*\d{1,2}:\d{2}\s*\)?\s*$", "", clean_desc_title).strip()
+        line_season = extract_season_label(raw_desc, default=season_label)
+        title, tag, category = infer_title_tag_category(
+            raw_desc,
+            fallback_title=clean_desc_title[:56] or f"Выпуск {line_season}",
+            default_season=line_season,
+        )
         games.append({
             "shortcode": code,
             "source": "schedule_summary",
+            "season": line_season,
             "date_key": date_key,
             "date_utc": post_date.isoformat(),
             "date_str": date_str,
             "date_short": date_short,
-            "time_str": "19:30",
+            "time_str": time_str,
             "day_name": day_name,
             "day_full": day_full,
             "title": title,
             "tag": tag,
             "category": category,
-            "price": "3 000 ₸",
+            "price": extract_price(raw_desc, default=default_price),
             "desc": f"{clean_desc_title}. Бронируйте стол заранее: команды 2–10 человек или сборная для одиночных игроков.",
-            "image_path": pick_clean_art_for_game(f"{title} {raw_desc}"),
-            "data_game": f"{title} ({date_short} в 19:30)",
+            "image_path": pick_clean_art_for_game(f"{title} {raw_desc}", site_dir=site_dir),
+            "data_game": f"{title} ({date_short} в {time_str})",
         })
 
     return games
 
 
 def parse_results_item(item: Dict[str, Any], site_dir: str, user_agent: str) -> Dict[str, Any]:
-    """Parses a game results post directly from timeline item."""
+    """Parses a game results post dynamically for any season, episode, or theme."""
     code = item["code"]
     caption = item.get("caption") or ""
     post_date: datetime = item["date_utc"]
     lines = [line.strip() for line in caption.split("\n") if line.strip()]
     first_line = lines[0] if lines else "Итоги игры"
+    fl_lower = first_line.lower()
 
-    title = first_line.replace("🎬", "").replace("⚡️", "").replace("🌲", "").strip()
+    title = re.sub(r"[🎬⚡️🌲🔥✨]+", "", first_line).strip()
     if not title.lower().startswith("итоги"):
         title = f"Итоги: {title}"
 
     badge = f"{post_date.day:02d} {MONTHS_RU.get(post_date.month, '')}"
-    if "s02e04" in first_line.lower() or "s2 e04" in first_line.lower():
-        badge += " · Сезон 02 Эпизод 04"
-        title = "Итоги 4 игры: Halloween Vibes 🎃"
-    elif "s02e03" in first_line.lower():
-        badge += " · Сезон 02 Эпизод 03"
-        title = "Итоги 3 игры: Сезон 02 Эпизод 03 🎬"
-    elif "гарри" in first_line.lower() or "поттер" in first_line.lower():
+    ep_match = re.search(r"s0?(\d+)\s*e0?(\d+)", fl_lower)
+    if ep_match:
+        s_num, e_num = int(ep_match.group(1)), int(ep_match.group(2))
+        badge += f" · Сезон {s_num:02d} Эпизод {e_num:02d}"
+        if "halloween" in fl_lower:
+            title = f"Итоги {e_num} игры: Halloween Vibes 🎃"
+        elif f"эпизод {e_num:02d}" not in title.lower():
+            title = f"Итоги {e_num} игры: Сезон {s_num:02d} Эпизод {e_num:02d} 🎬"
+    elif "гарри" in fl_lower or "поттер" in fl_lower:
         badge += " · Спецвыпуск"
         title = "Итоги: Вселенная Гарри Поттера ⚡"
-    elif "сумерк" in first_line.lower():
+    elif "сумерк" in fl_lower:
         badge += " · Франшиза"
         title = "Итоги: Сага «Сумерки» 🐺"
+    elif "новогод" in fl_lower:
+        badge += " · Спецвыпуск"
+        title = "Итоги: Новогодний Киноквиз 🎄"
+    elif "superaction" in fl_lower or "обо вс" in fl_lower:
+        badge += " · Спецформат"
+        title = "Итоги: Superaction «Обо всём» 🔥"
     else:
         badge += " · Киноквиз ACTION"
 
     podium_entries = []
     for line in lines[1:]:
-        if line.startswith("🥇") or "1 место" in line.lower():
-            team = line.replace("🥇", "").replace("1 место", "").replace(":", "").strip()
+        if line.startswith("🥇") or re.search(r"\b1\s*место\b", line.lower()):
+            team = re.sub(r"🥇|1\s*место", "", line, flags=re.IGNORECASE).replace(":", "").strip(" -—–")
             podium_entries.append({"label": "1 место:", "team": team})
-        elif line.startswith("🥈") or "2 место" in line.lower():
-            team = line.replace("🥈", "").replace("2 место", "").replace(":", "").strip()
+        elif line.startswith("🥈") or re.search(r"\b2\s*место\b", line.lower()):
+            team = re.sub(r"🥈|2\s*место", "", line, flags=re.IGNORECASE).replace(":", "").strip(" -—–")
             podium_entries.append({"label": "2 место:", "team": team})
-        elif line.startswith("🥉") or "3 место" in line.lower():
-            team = line.replace("🥉", "").replace("3 место", "").replace(":", "").strip()
+        elif line.startswith("🥉") or re.search(r"\b3\s*место\b", line.lower()):
+            team = re.sub(r"🥉|3\s*место", "", line, flags=re.IGNORECASE).replace(":", "").strip(" -—–")
             podium_entries.append({"label": "3 место:", "team": team})
 
-    # Reuse existing image if already present under any date prefix for this shortcode
     existing_img = None
     images_dir = os.path.join(site_dir, "assets", "images")
     if os.path.isdir(images_dir):
@@ -468,7 +971,8 @@ def parse_results_item(item: Dict[str, Any], site_dir: str, user_agent: str) -> 
     else:
         image_rel_path = f"assets/images/result-{post_date.strftime('%Y%m%d')}-{code}-0.jpg"
         image_abs_path = os.path.join(site_dir, image_rel_path)
-        download_media(item.get("display_uri", ""), image_abs_path, user_agent)
+        if not download_media(item.get("display_uri", ""), image_abs_path, user_agent):
+            image_rel_path = "assets/images/gal-team-dnk-halloween-4x3.jpg"
 
     return {
         "shortcode": code,
@@ -482,39 +986,288 @@ def parse_results_item(item: Dict[str, Any], site_dir: str, user_agent: str) -> 
 
 
 def parse_standings_item(item: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Parses season standings from table announcement caption."""
+    """
+    Dynamically parses season standings from Instagram caption text.
+    Supports any team names, league section headers ('Джедаи' / 'Падаваны'),
+    numbered/bulleted lines, and decimal points with comma or dot.
+    """
     caption = item.get("caption") or ""
-    standings_raw = [
-        ("ДНК", 31.0, "jedi"),
-        ("Heavy Mental", 30.0, "jedi"),
-        ("Неудержимые белки", 26.5, "jedi"),
-        ("Ошиблись дверью", 17.0, "jedi"),
-        ("Серпом по зайцам", 16.5, "jedi"),
-        ("Лё Шифр", 15.0, "jedi"),
-        ("MALUBULUL", 14.5, "padawan"),
-        ("Toxic Dream Team", 11.0, "padawan"),
-        ("Общий котёл", 8.5, "padawan"),
-    ]
+    lines = [ln.strip() for ln in caption.split("\n") if ln.strip()]
 
-    extracted = {}
-    for team, default_pts, _league in standings_raw:
-        pattern = re.compile(re.escape(team) + r"[^\d]{1,50}?(\d+(?:[,\.]\d+)?)\s*балл", re.IGNORECASE)
-        m = pattern.search(caption)
-        if m:
-            try:
-                extracted[team] = float(m.group(1).replace(",", "."))
-            except ValueError:
-                extracted[team] = default_pts
-        else:
-            extracted[team] = default_pts
+    current_league: Optional[str] = None
+    parsed: Dict[str, Dict[str, Any]] = {}
 
-    result = [
-        {"team": team, "points": extracted.get(team, default_pts), "league": league}
-        for team, default_pts, league in standings_raw
-    ]
+    entry_re = re.compile(
+        r"^(?:[\d]{1,2}[\.\)]\s*|[🥇🥈🥉🏅⚔️🌟⭐•\-–—]+\s*)?"
+        r"(.+?)"
+        r"\s*(?:[—–\-:]|\()\s*"
+        r"(\d+(?:[,\.]\d+)?)\s*(?:балл[а-я]*|б\.?)?\)?[\s\.]*$",
+        re.IGNORECASE,
+    )
+
+    for line in lines:
+        low = line.lower()
+        if "джеда" in low and not re.search(r"\d+(?:[,\.]\d+)?\s*(?:балл|б\.)", low):
+            current_league = "jedi"
+            continue
+        if "падаван" in low and not re.search(r"\d+(?:[,\.]\d+)?\s*(?:балл|б\.)", low):
+            current_league = "padawan"
+            continue
+
+        m = entry_re.match(line)
+        if not m:
+            continue
+
+        raw_team = re.sub(r"^[🥇🥈🥉🏅⚔️🌟⭐🔥✨\s]+", "", m.group(1)).strip(" «»\"'")
+        if not raw_team or len(raw_team) < 2 or len(raw_team) > 60:
+            continue
+        if any(skip in raw_team.lower() for skip in ("сезон", "итого", "игра", "турнир", "место")):
+            continue
+
+        try:
+            pts = float(m.group(2).replace(",", "."))
+        except ValueError:
+            continue
+
+        league = current_league or KNOWN_TEAMS_LEAGUE.get(raw_team.lower())
+        key = raw_team.lower()
+        parsed[key] = {"team": raw_team, "points": pts, "league": league}
+
+    if not parsed:
+        # Secondary fallback: search for known teams mentioned inline with "N балл"
+        for team_key, league in KNOWN_TEAMS_LEAGUE.items():
+            pattern = re.compile(re.escape(team_key) + r"[^\d]{1,40}?(\d+(?:[,\.]\d+)?)\s*балл", re.IGNORECASE)
+            m = pattern.search(caption)
+            if m:
+                try:
+                    pts = float(m.group(1).replace(",", "."))
+                    parsed[team_key] = {"team": team_key.title(), "points": pts, "league": league}
+                except ValueError:
+                    pass
+
+    result = list(parsed.values())
     result.sort(key=lambda x: x["points"], reverse=True)
+
+    # Assign default league if a standings post had no league headers
+    for idx, entry in enumerate(result):
+        if not entry.get("league"):
+            entry["league"] = "jedi" if idx < max(1, (len(result) * 2) // 3) else "padawan"
+
     return result
 
+
+# ---------------------------------------------------------------------------
+# Local schedule.json source of truth
+# ---------------------------------------------------------------------------
+
+def load_local_schedule(schedule_path: str, now_krg: datetime) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Loads curated/manual games from schedule.json.
+    Returns (normalized_games, meta_dict) where meta_dict may include hidden_dates, season, instagram_schedule_url.
+    """
+    meta: Dict[str, Any] = {
+        "season": DEFAULT_SEASON,
+        "default_time": DEFAULT_TIME,
+        "default_price": DEFAULT_PRICE,
+        "instagram_schedule_url": None,
+        "hidden_dates": set(),
+        "exists": False,
+    }
+    if not os.path.exists(schedule_path):
+        return [], meta
+
+    try:
+        with open(schedule_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception as exc:
+        logger.warning("Could not read %s: %s", schedule_path, exc)
+        return [], meta
+
+    meta["exists"] = True
+    meta["season"] = raw.get("season") or DEFAULT_SEASON
+    meta["default_time"] = raw.get("default_time") or DEFAULT_TIME
+    meta["default_price"] = raw.get("default_price") or DEFAULT_PRICE
+    meta["instagram_schedule_url"] = raw.get("instagram_schedule_url") or None
+
+    games: List[Dict[str, Any]] = []
+    for entry in raw.get("games") or []:
+        if not isinstance(entry, dict):
+            continue
+        raw_date = str(entry.get("date") or entry.get("date_key") or entry.get("date_str") or "").strip()
+        date_parts = parse_game_date_parts(raw_date, now_krg=now_krg)
+        if not date_parts:
+            logger.warning("Skipping schedule.json entry with invalid date: %s", entry)
+            continue
+
+        y, mo, d = date_parts
+        date_key = f"{y:04d}-{mo:02d}-{d:02d}"
+        if entry.get("hidden") or entry.get("cancelled"):
+            meta["hidden_dates"].add(date_key)
+            continue
+
+        dt_game = datetime(y, mo, d, tzinfo=KRG_TZ)
+        day_name = DAYS_RU.get(dt_game.weekday(), "ВТ")
+        day_full = DAYS_RU_FULL.get(dt_game.weekday(), "Вторник")
+        date_str = f"{d:02d} {MONTHS_RU[mo]}"
+        date_short = f"{d:02d}.{mo:02d}"
+        time_str = str(entry.get("time") or meta["default_time"]).strip()
+        title = str(entry.get("title") or "").strip()
+        if not title:
+            continue
+
+        season_label = str(entry.get("season") or extract_season_label(title, default=meta["season"]))
+        inferred_title, inferred_tag, inferred_cat = infer_title_tag_category(
+            title,
+            fallback_title=title,
+            default_season=season_label,
+        )
+        tag = str(entry.get("tag") or inferred_tag).strip()
+        category = str(entry.get("category") or inferred_cat).strip()
+        price = str(entry.get("price") or meta["default_price"]).strip()
+        desc = str(
+            entry.get("desc")
+            or "Нестандартные раунды, любимые кадры и драйв большого кинобаттла. Собирай команду от 2 до 10 человек или приходи один!"
+        ).strip()
+        image_path = str(entry.get("image") or pick_clean_art_for_game(title)).strip()
+
+        games.append({
+            "shortcode": "schedule-json",
+            "source": "schedule_json",
+            "season": season_label,
+            "date_key": date_key,
+            "date_utc": dt_game.isoformat(),
+            "date_str": date_str,
+            "date_short": date_short,
+            "time_str": time_str,
+            "day_name": day_name,
+            "day_full": day_full,
+            "title": title or inferred_title,
+            "tag": tag,
+            "category": category,
+            "price": price,
+            "desc": desc,
+            "image_path": image_path,
+            "data_game": str(entry.get("data_game") or f"{title} ({date_short} в {time_str})"),
+        })
+
+    return games, meta
+
+
+def save_local_schedule(schedule_path: str, payload: Dict[str, Any]) -> None:
+    with open(schedule_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    logger.info("Saved local schedule to %s", schedule_path)
+
+
+def upsert_schedule_json_game(
+    schedule_path: str,
+    date_str: str,
+    title: str,
+    now_krg: datetime,
+    time_str: str = DEFAULT_TIME,
+    tag: Optional[str] = None,
+    category: Optional[str] = None,
+    price: str = DEFAULT_PRICE,
+    desc: Optional[str] = None,
+    image: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Adds or updates a game in schedule.json by normalized date."""
+    parts = parse_game_date_parts(date_str, now_krg=now_krg)
+    if not parts:
+        raise ValueError(f"Не удалось распознать дату: {date_str!r}. Используйте формат YYYY-MM-DD (например, 2027-01-05).")
+    y, mo, d = parts
+    date_key = f"{y:04d}-{mo:02d}-{d:02d}"
+
+    if os.path.exists(schedule_path):
+        with open(schedule_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    else:
+        data = {
+            "version": 1,
+            "season": extract_season_label(title, default=DEFAULT_SEASON),
+            "default_time": DEFAULT_TIME,
+            "default_price": DEFAULT_PRICE,
+            "instagram_schedule_url": f"https://www.instagram.com/{PROFILE_USERNAME}/",
+            "games": [],
+        }
+
+    _, inferred_tag, inferred_cat = infer_title_tag_category(title, fallback_title=title, default_season=data.get("season", DEFAULT_SEASON))
+    new_entry = {
+        "date": date_key,
+        "time": time_str or data.get("default_time", DEFAULT_TIME),
+        "title": title.strip(),
+        "tag": (tag or inferred_tag).strip(),
+        "category": (category or inferred_cat).strip(),
+        "price": (price or data.get("default_price", DEFAULT_PRICE)).strip(),
+        "desc": (
+            desc
+            or "Нестандартные раунды, любимые кадры и драйв большого кинобаттла. Собирай команду от 2 до 10 человек или приходи один!"
+        ).strip(),
+        "image": (image or pick_clean_art_for_game(title)).strip(),
+    }
+
+    games = [g for g in (data.get("games") or []) if isinstance(g, dict) and g.get("date") != date_key]
+    games.append(new_entry)
+    games.sort(key=lambda g: str(g.get("date", "9999-99-99")))
+    data["games"] = games
+    save_local_schedule(schedule_path, data)
+    return new_entry
+
+
+def remove_schedule_json_game(schedule_path: str, date_str: str, now_krg: datetime) -> bool:
+    """Marks a game date as hidden in schedule.json so it is removed from index.html and ignored on sync."""
+    parts = parse_game_date_parts(date_str, now_krg=now_krg)
+    if not parts:
+        raise ValueError(f"Не удалось распознать дату: {date_str!r}.")
+    date_key = f"{parts[0]:04d}-{parts[1]:02d}-{parts[2]:02d}"
+
+    if os.path.exists(schedule_path):
+        with open(schedule_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    else:
+        data = {
+            "version": 1,
+            "season": DEFAULT_SEASON,
+            "default_time": DEFAULT_TIME,
+            "default_price": DEFAULT_PRICE,
+            "games": [],
+        }
+
+    games = [g for g in (data.get("games") or []) if not (isinstance(g, dict) and g.get("date") == date_key)]
+    games.append({"date": date_key, "hidden": True})
+    games.sort(key=lambda g: str(g.get("date", "9999-99-99")))
+    data["games"] = games
+    save_local_schedule(schedule_path, data)
+    return True
+
+
+def prune_schedule_json(schedule_path: str, now_krg: datetime) -> int:
+    """Removes expired games from schedule.json. Returns count removed."""
+    if not os.path.exists(schedule_path):
+        return 0
+    with open(schedule_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    games = data.get("games") or []
+    kept = []
+    removed = 0
+    for g in games:
+        if not isinstance(g, dict):
+            continue
+        cutoff = parse_game_cutoff_datetime(str(g.get("date") or ""), now_krg=now_krg, date_key=g.get("date"))
+        if cutoff < now_krg:
+            removed += 1
+        else:
+            kept.append(g)
+    if removed > 0:
+        data["games"] = kept
+        save_local_schedule(schedule_path, data)
+    return removed
+
+
+# ---------------------------------------------------------------------------
+# HTML Generators & Updaters
+# ---------------------------------------------------------------------------
 
 def split_hero_title(title: str) -> str:
     """Formats poster title into 2 clean lines with gold emphasis on the second line."""
@@ -522,6 +1275,9 @@ def split_hero_title(title: str) -> str:
     if ": " in esc:
         a, b = esc.split(": ", 1)
         return f'{a}<br><span class="text-gold">{b}</span>'
+    if " · " in esc:
+        a, b = esc.split(" · ", 1)
+        return f'{a}<br><span class="text-gold">· {b}</span>'
     words = esc.split()
     if len(words) >= 2:
         mid = max(1, len(words) // 2)
@@ -529,43 +1285,46 @@ def split_hero_title(title: str) -> str:
     return f'<span class="text-gold">{esc}</span>'
 
 
-def generate_hero_poster_html(featured_game: Optional[Dict[str, Any]]) -> str:
+def generate_hero_poster_html(featured_game: Optional[Dict[str, Any]], default_season: str = DEFAULT_SEASON) -> str:
     """Generates Hero Premiere Card HTML matching Cinema Festival Awards Night design."""
     if not featured_game:
+        season_esc = html.escape(default_season)
         return f"""        <div class="poster">
           <div class="poster-ribbon">Следующая премьера</div>
           <div class="poster-head">
-            <span>Сезон 02</span>
+            <span>{season_esc}</span>
             <span>СКОРО В АФИШЕ · 19:30</span>
           </div>
           <div class="poster-art">
-            <img src="assets/images/logo-hd.png?v=2" alt="ACTION Киноквиз — Новый выпуск Сезона 02" width="1328" height="906">
+            <img src="assets/images/logo-hd.png?v=2" alt="ACTION Киноквиз — Новый выпуск {season_esc}" width="1328" height="906">
           </div>
-          <div class="poster-title">Новый выпуск<br><span class="text-gold">Сезона 02</span></div>
+          <div class="poster-title">Новый выпуск<br><span class="text-gold">{season_esc}</span></div>
           <div class="gold-line poster-divider"></div>
           <div class="poster-footer">
             <div class="poster-venue">
               <a href="{VENUE_2GIS_URL}" target="_blank" rel="noopener">Бар «То Место» (2GIS ↗)</a><br>
               пр. Нуркена Абдирова, 5
             </div>
-            <div class="poster-price">3 000 ₸</div>
+            <div class="poster-price">{DEFAULT_PRICE}</div>
           </div>
           <button class="btn full" type="button" data-open>Предзапись на игру →</button>
         </div>"""
 
-    title = featured_game.get("title", "Новый выпуск Сезона 02")
+    title = featured_game.get("title", f"Новый выпуск {default_season}")
+    season = html.escape(featured_game.get("season") or extract_season_label(title, default=default_season))
     title_html = split_hero_title(title)
     img_src = html.escape(featured_game.get("image_path", "assets/images/logo-hd.png?v=2"))
     date_str = html.escape(featured_game.get("date_str", "").upper())
     day_name = html.escape(featured_game.get("day_name", "ВТ"))
-    time_str = html.escape(featured_game.get("time_str", "19:30"))
+    time_str = html.escape(featured_game.get("time_str", DEFAULT_TIME))
+    price = html.escape(featured_game.get("price", DEFAULT_PRICE))
     data_game = html.escape(featured_game.get("data_game", f"{title} ({date_str} в {time_str})"))
     alt_text = html.escape(f"Афиша {title}")
 
     return f"""        <div class="poster">
           <div class="poster-ribbon">Следующая премьера</div>
           <div class="poster-head">
-            <span>Сезон 02</span>
+            <span>{season}</span>
             <span>{day_name} · {date_str} · {time_str}</span>
           </div>
           <div class="poster-art">
@@ -578,28 +1337,69 @@ def generate_hero_poster_html(featured_game: Optional[Dict[str, Any]]) -> str:
               <a href="{VENUE_2GIS_URL}" target="_blank" rel="noopener">Бар «То Место» (2GIS ↗)</a><br>
               пр. Нуркена Абдирова, 5
             </div>
-            <div class="poster-price">3 000 ₸</div>
+            <div class="poster-price">{price}</div>
           </div>
           <button class="btn full" type="button" data-game="{data_game}">Забронировать стол →</button>
         </div>"""
 
 
-def generate_games_html(announcements: List[Dict[str, Any]]) -> str:
+def generate_schedule_head_html(announcements: List[Dict[str, Any]]) -> str:
+    """Generates dynamic <h2> and subtitle <p> for #schedule matching active upcoming games."""
+    if not announcements:
+        return (
+            "        <h2>Ближайшие игры</h2>\n"
+            "        <p>Анонс новых премьер скоро появится в нашем Instagram — оставить предзапись для команды можно уже сейчас.</p>"
+        )
+
+    months: List[int] = []
+    for a in announcements:
+        dk = a.get("date_key", "")
+        m = re.match(r"^\d{4}-(\d{2})-\d{2}$", dk)
+        if m:
+            mo = int(m.group(1))
+            if mo not in months:
+                months.append(mo)
+
+    if len(months) == 1 and months[0] in MONTHS_RU:
+        heading = f"Афиша {MONTHS_RU[months[0]]}"
+    elif len(months) == 2 and all(mo in MONTHS_RU for mo in months):
+        heading = f"Афиша {MONTHS_RU[months[0]]} и {MONTHS_RU[months[1]]}"
+    else:
+        heading = "Ближайшие игры"
+
+    n = len(announcements)
+    premiere_word = pluralize_ru(n, "ближайшая премьера", "ближайшие премьеры", "ближайших премьер")
+    titles_preview = ", ".join(a.get("title", "") for a in announcements[:4] if a.get("title"))
+    if n > 4:
+        titles_preview += " и другие игры"
+
+    subtitle = f"{n} {premiere_word}: {titles_preview}. Бронируй стол заранее!"
+    return f"        <h2>{html.escape(heading)}</h2>\n        <p>{html.escape(subtitle)}</p>"
+
+
+def generate_schedule_link_html(schedule_url: Optional[str]) -> str:
+    """Generates the Instagram schedule CTA link in #schedule footer."""
+    url = schedule_url or f"https://www.instagram.com/{PROFILE_USERNAME}/"
+    return f'        <a class="btn outline" href="{html.escape(url)}" target="_blank" rel="noopener">Расписание в Instagram ↗</a>'
+
+
+def generate_games_html(announcements: List[Dict[str, Any]], default_season: str = DEFAULT_SEASON) -> str:
     """Generates schedule cards in Cinema Festival Awards Night style."""
     if not announcements:
-        return """          <article class="game featured" data-category="season">
+        season_esc = html.escape(default_season)
+        return f"""          <article class="game featured" data-category="season">
             <div class="game-top"><strong>ВТОРНИК · 19:30</strong><span>Открыта предзапись</span></div>
             <div class="game-thumb">
-              <img src="assets/images/logo-hd.png?v=2" alt="ACTION Киноквиз — Новый выпуск Сезона 02" width="960" height="540" loading="lazy">
+              <img src="assets/images/logo-hd.png?v=2" alt="ACTION Киноквиз — Новый выпуск {season_esc}" width="960" height="540" loading="lazy">
             </div>
             <div class="game-body">
-              <h3>Новый выпуск Сезона 02</h3>
-              <div class="game-meta-line">Сезон 02 · Ближайшая игра</div>
+              <h3>Новый выпуск {season_esc}</h3>
+              <div class="game-meta-line">{season_esc} · Ближайшая игра</div>
               <div class="game-info">
                 <span>19:30 (Вторник)</span>
                 <span>Бар «То Место»</span>
                 <span>2–10 игроков</span>
-                <span>3 000 ₸ / чел.</span>
+                <span>{DEFAULT_PRICE} / чел.</span>
               </div>
               <p class="game-desc">
                 Точная тема выпуска скоро появится в нашем Instagram, но занять лучший стол для команды можно уже сейчас!
@@ -613,13 +1413,14 @@ def generate_games_html(announcements: List[Dict[str, Any]]) -> str:
         featured_cls = " featured" if i == 0 else ""
         img_src = html.escape(a.get("image_path", "assets/images/logo-hd.png?v=2"))
         title = html.escape(a.get("title", ""))
-        tag = html.escape(a.get("tag", "Сезон 02 · Ближайшая игра"))
+        tag = html.escape(a.get("tag", f"{default_season} · Ближайшая игра"))
         desc = html.escape(a.get("desc", ""))
         category = html.escape(a.get("category", "season"))
-        data_game = html.escape(a.get("data_game", f"{title} (19:30)"))
+        price = html.escape(a.get("price", DEFAULT_PRICE))
+        data_game = html.escape(a.get("data_game", f"{title} ({DEFAULT_TIME})"))
         day_name = html.escape(a.get("day_name", "ВТ"))
         day_full = html.escape(a.get("day_full", "Вторник"))
-        time_str = html.escape(a.get("time_str", "19:30"))
+        time_str = html.escape(a.get("time_str", DEFAULT_TIME))
         date_header = f"{day_name}, {html.escape(a.get('date_str', '').upper())} · {time_str}"
 
         card = f"""          <article class="game{featured_cls}" data-category="{category}">
@@ -634,7 +1435,7 @@ def generate_games_html(announcements: List[Dict[str, Any]]) -> str:
                 <span>{time_str} ({day_full})</span>
                 <span>Бар «То Место»</span>
                 <span>2–10 игроков</span>
-                <span>3 000 ₸ / чел.</span>
+                <span>{price} / чел.</span>
               </div>
               <p class="game-desc">
                 {desc}
@@ -647,17 +1448,21 @@ def generate_games_html(announcements: List[Dict[str, Any]]) -> str:
     return "\n\n".join(cards)
 
 
-def generate_select_games_html(announcements: List[Dict[str, Any]]) -> str:
+def generate_select_games_html(announcements: List[Dict[str, Any]], default_season: str = DEFAULT_SEASON) -> str:
     """Generates <option> elements for the booking modal."""
     if not announcements:
-        return '            <option value="Новый выпуск Сезона 02 (ВТ в 19:30)">Новый выпуск Сезона 02 (Вторник в 19:30) — Предзапись</option>'
+        season_esc = html.escape(default_season)
+        return f'            <option value="Новый выпуск {season_esc} (ВТ в 19:30)">Новый выпуск {season_esc} (Вторник в 19:30) — Предзапись</option>'
 
     options = []
     for i, a in enumerate(announcements):
         title = html.escape(a.get("title", ""))
-        data_game = html.escape(a.get("data_game", f"{title} (19:30)"))
+        data_game = html.escape(a.get("data_game", f"{title} ({DEFAULT_TIME})"))
         status_suffix = " — Ближайшая игра" if i == 0 else " — Открыта запись"
-        opt_text = f"{title} ({html.escape(a.get('day_name', 'ВТ'))}, {html.escape(a.get('date_str', ''))} в {html.escape(a.get('time_str', '19:30'))}){status_suffix}"
+        opt_text = (
+            f"{title} ({html.escape(a.get('day_name', 'ВТ'))}, "
+            f"{html.escape(a.get('date_str', ''))} в {html.escape(a.get('time_str', DEFAULT_TIME))}){status_suffix}"
+        )
         options.append(f'            <option value="{data_game}">{opt_text}</option>')
     return "\n".join(options)
 
@@ -672,7 +1477,7 @@ def generate_results_html(results: List[Dict[str, Any]]) -> str:
         badge = html.escape(r.get("badge", ""))
         img_src = html.escape(r.get("image_path", "assets/images/gal-team-dnk-halloween-4x3.jpg"))
         title = html.escape(r.get("title", ""))
-        ig_url = html.escape(r.get("ig_url", "https://www.instagram.com/action_kinoquiz_krg/"))
+        ig_url = html.escape(r.get("ig_url", f"https://www.instagram.com/{PROFILE_USERNAME}/"))
         podium_lines = [
             f'              <div><span>{html.escape(p["label"])}</span> <b>{html.escape(p["team"])}</b></div>'
             for p in r.get("podium", [])[:3]
@@ -704,13 +1509,17 @@ def generate_standings_html(standings: List[Dict[str, Any]]) -> str:
     if not standings:
         return ""
 
+    first_padawan_seen = False
     rows = []
     for pos, item in enumerate(standings, start=1):
         team = html.escape(item["team"])
         pts = f"{item['points']:.1f} баллов"
         league = item["league"]
         league_display = "Джедаи" if league == "jedi" else "Падаваны"
-        team_display = f"<b>{team}</b>" if pos <= 3 or (league == "padawan" and pos == 7) else team
+        is_top_padawan = league == "padawan" and not first_padawan_seen
+        if is_top_padawan:
+            first_padawan_seen = True
+        team_display = f"<b>{team}</b>" if pos <= 3 or is_top_padawan else team
         rows.append(
             f'              <tr data-league="{league}"><td class="pos">{pos:02d}</td><td>{team_display}</td><td>{league_display}</td><td class="pts">{pts}</td></tr>'
         )
@@ -719,6 +1528,26 @@ def generate_standings_html(standings: List[Dict[str, Any]]) -> str:
         '              <tr style="background:rgba(245,197,24,0.08)"><td class="pos">+</td><td style="color:var(--gold);font-weight:800">Твоя новая команда?</td><td>Ждём вас</td><td class="pts">+3.0 балла</td></tr>'
     )
     return "\n".join(rows)
+
+
+def build_active_games_payload(announcements: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Builds the structured active_games list consumed directly by whatsapp-bot/src/games/gameLoader.js."""
+    payload: List[Dict[str, Any]] = []
+    for idx, a in enumerate(announcements, start=1):
+        payload.append({
+            "id": f"game-{idx}",
+            "title": a.get("title", ""),
+            "dateKey": a.get("date_key", ""),
+            "dateStr": a.get("date_str", ""),
+            "timeStr": a.get("time_str", DEFAULT_TIME),
+            "dayName": a.get("day_name", "ВТ"),
+            "price": a.get("price", DEFAULT_PRICE),
+            "status": "Ближайшая игра" if idx == 1 else "Открыта запись",
+            "desc": a.get("desc", ""),
+            "imagePath": a.get("image_path", ""),
+            "rawOptionValue": a.get("data_game", f"{a.get('title', '')} ({a.get('date_short', '')} в {a.get('time_str', DEFAULT_TIME)})"),
+        })
+    return payload
 
 
 def update_delimited_block(content: str, start_marker: str, end_marker: str, new_block: str) -> Tuple[str, bool]:
@@ -745,13 +1574,14 @@ def load_state(state_path: str) -> Dict[str, Any]:
                 return json.load(f)
         except Exception as exc:
             logger.warning("Could not read state file %s: %s", state_path, exc)
-    return {"version": 2, "profile": PROFILE_USERNAME, "last_sync_utc": None, "processed_posts": {}}
+    return {"version": 3, "profile": PROFILE_USERNAME, "last_sync_utc": None, "processed_posts": {}, "active_games": []}
 
 
 def save_state(state_path: str, state: Dict[str, Any]) -> None:
     try:
         with open(state_path, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
+            f.write("\n")
         logger.info("Saved sync state to %s", state_path)
     except Exception as exc:
         logger.error("Could not write state file %s: %s", state_path, exc)
@@ -760,11 +1590,21 @@ def save_state(state_path: str, state: Dict[str, Any]) -> None:
 def merge_and_filter_announcements(
     announcements: List[Dict[str, Any]],
     now_krg: datetime,
+    hidden_dates: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
-    """Filters out expired games, deduplicates by date_key (preferring full announcement over schedule summary), and sorts chronologically."""
+    """
+    Filters out expired or hidden games, deduplicates by date_key using source priority
+    (schedule_json > announcement > schedule_summary > existing_html), and sorts chronologically.
+    """
+    hidden = hidden_dates or set()
     by_date: Dict[str, Dict[str, Any]] = {}
     for a in announcements:
-        cutoff = parse_game_cutoff_datetime(a.get("date_str", ""), now_krg=now_krg)
+        date_key = a.get("date_key") or ""
+        if date_key and date_key in hidden:
+            logger.info("Game '%s' on %s hidden via schedule.json.", a.get("title"), date_key)
+            continue
+
+        cutoff = parse_game_cutoff_datetime(a.get("date_str", ""), now_krg=now_krg, date_key=date_key or None)
         if cutoff < now_krg:
             logger.info(
                 "Game '%s' on %s has expired (cutoff %s < now %s). Removed from schedule.",
@@ -772,9 +1612,15 @@ def merge_and_filter_announcements(
             )
             continue
 
-        key = a.get("date_key") or a.get("date_str", "")
+        key = date_key or a.get("date_str", "")
         existing = by_date.get(key)
-        if existing is None or (existing.get("source") == "schedule_summary" and a.get("source") == "announcement"):
+        if existing is None:
+            by_date[key] = a
+            continue
+
+        new_prio = SOURCE_PRIORITY.get(a.get("source", ""), 0)
+        old_prio = SOURCE_PRIORITY.get(existing.get("source", ""), 0)
+        if new_prio > old_prio:
             by_date[key] = a
 
     active = list(by_date.values())
@@ -783,7 +1629,7 @@ def merge_and_filter_announcements(
 
 
 def parse_existing_html_games(html_content: str, now_krg: datetime) -> List[Dict[str, Any]]:
-    """Extracts existing game cards from index.html so expired dates can be pruned even when Instagram blocks."""
+    """Extracts existing game cards from index.html so future dates survive Instagram downtime or truncation."""
     m_block = re.search(r"<!-- AUTOSYNC:GAMES_START -->([\s\S]*?)<!-- AUTOSYNC:GAMES_END -->", html_content)
     if not m_block:
         return []
@@ -792,19 +1638,20 @@ def parse_existing_html_games(html_content: str, now_krg: datetime) -> List[Dict
     for m_art in re.finditer(r'<article\s+class="game[^"]*"\s+data-category="([^"]*)"[^>]*>([\s\S]*?)</article>', m_block.group(1)):
         category = m_art.group(1) or "season"
         body = m_art.group(2)
-        m_top = re.search(r"<div class=\"game-top\"><strong>([^<]+)</strong>", body)
+        m_top = re.search(r'<div class="game-top"><strong>([^<]+)</strong>', body)
         m_img = re.search(r'<img\s+src="([^"]+)"', body)
         m_h3 = re.search(r"<h3>([^<]+)</h3>", body)
         m_tag = re.search(r'<div class="game-meta-line">([^<]+)</div>', body)
         m_desc = re.search(r'<p class="game-desc">([\s\S]*?)</p>', body)
         m_btn = re.search(r'data-game="([^"]+)"', body)
+        m_price = re.search(r"<span>([^<]*(?:₸|тг)[^<]*)</span>", body, re.IGNORECASE)
 
         top_text = html.unescape(m_top.group(1).strip()) if m_top else ""
         title = html.unescape(m_h3.group(1).strip()) if m_h3 else ""
         if not title:
             continue
 
-        time_str = "19:30"
+        time_str = DEFAULT_TIME
         m_time = re.search(r"\d{1,2}:\d{2}", top_text)
         if m_time:
             time_str = m_time.group(0)
@@ -816,9 +1663,13 @@ def parse_existing_html_games(html_content: str, now_krg: datetime) -> List[Dict
         dt_game = datetime(y, mo, d, tzinfo=KRG_TZ)
         date_str = f"{d:02d} {MONTHS_RU[mo]}"
         date_short = f"{d:02d}.{mo:02d}"
+        price = extract_price(html.unescape(m_price.group(1))) if m_price else DEFAULT_PRICE
+        tag_text = html.unescape(m_tag.group(1).strip()) if m_tag else DEFAULT_SEASON
+
         games.append({
             "shortcode": "existing-html",
-            "source": "announcement",
+            "source": "existing_html",
+            "season": extract_season_label(f"{title} {tag_text}", default=DEFAULT_SEASON),
             "date_key": f"{y:04d}-{mo:02d}-{d:02d}",
             "date_utc": dt_game.isoformat(),
             "date_str": date_str,
@@ -827,9 +1678,9 @@ def parse_existing_html_games(html_content: str, now_krg: datetime) -> List[Dict
             "day_name": DAYS_RU.get(dt_game.weekday(), "ВТ"),
             "day_full": DAYS_RU_FULL.get(dt_game.weekday(), "Вторник"),
             "title": title,
-            "tag": html.unescape(m_tag.group(1).strip()) if m_tag else "Сезон 02",
+            "tag": tag_text,
             "category": category,
-            "price": "3 000 ₸",
+            "price": price,
             "desc": re.sub(r"\s+", " ", html.unescape(m_desc.group(1))).strip() if m_desc else "",
             "image_path": html.unescape(m_img.group(1).strip()) if m_img else pick_clean_art_for_game(title),
             "data_game": html.unescape(m_btn.group(1).strip()) if m_btn else f"{title} ({date_short} в {time_str})",
@@ -857,13 +1708,16 @@ def update_jsonld_event(html_content: str, featured_game: Optional[Dict[str, Any
     updated = False
     for node in graph:
         if isinstance(node, dict) and node.get("@type") == "Event":
-            time_str = featured_game.get("time_str", "19:30")
-            node["name"] = f"ACTION Киноквиз — {featured_game.get('title', 'Сезон 02')}"
+            time_str = featured_game.get("time_str", DEFAULT_TIME)
+            node["name"] = f"ACTION Киноквиз — {featured_game.get('title', DEFAULT_SEASON)}"
             node["startDate"] = f"{featured_game['date_key']}T{time_str}:00+05:00"
-            img_path = featured_game.get("image_path", "assets/images/art-dec08-s02e06.jpg").split("?")[0]
+            img_path = featured_game.get("image_path", "assets/images/logo-hd.png").split("?")[0]
             node["image"] = f"https://action-kinoquiz-krg.web.app/{img_path}"
             if featured_game.get("desc"):
                 node["description"] = featured_game["desc"]
+            price_digits = re.sub(r"\D", "", featured_game.get("price", ""))
+            if price_digits and isinstance(node.get("offers"), dict):
+                node["offers"]["price"] = price_digits
             updated = True
             break
 
@@ -874,127 +1728,171 @@ def update_jsonld_event(html_content: str, featured_game: Optional[Dict[str, Any
     return html_content[:m.start(2)] + new_json + html_content[m.end(2):]
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Synchronize website content with Instagram @action_kinoquiz_krg")
-    parser.add_argument("--site-dir", default=".", help="Root directory containing index.html and assets/")
-    parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help="Number of recent posts to check")
-    parser.add_argument("--dry-run", action="store_true", help="Report proposed changes without writing to disk")
-    parser.add_argument("--force", action="store_true", help="Force update even if posts are already processed")
-    args = parser.parse_args()
+# ---------------------------------------------------------------------------
+# Core Synchronization Entrypoint
+# ---------------------------------------------------------------------------
 
-    site_dir = os.path.abspath(args.site_dir)
+def run_sync(
+    site_dir: str,
+    limit: int = DEFAULT_LIMIT,
+    dry_run: bool = False,
+    local_only: bool = False,
+    now_krg: Optional[datetime] = None,
+    now_utc: Optional[datetime] = None,
+    fetcher=None,
+) -> Dict[str, Any]:
+    """Runs full sync and returns summary dict (easy to test deterministically)."""
+    site_dir = os.path.abspath(site_dir)
     index_html_path = os.path.join(site_dir, "index.html")
     state_file_path = os.path.join(site_dir, "instagram_state.json")
+    schedule_file_path = os.path.join(site_dir, "schedule.json")
 
     if not os.path.exists(index_html_path):
-        logger.error("index.html not found at %s", index_html_path)
-        sys.exit(1)
+        raise FileNotFoundError(f"index.html not found at {index_html_path}")
 
     with open(index_html_path, "r", encoding="utf-8") as f:
         original_html = f.read()
 
-    logger.info("Starting Instagram synchronization for %s in %s", PROFILE_USERNAME, site_dir)
+    now_krg = now_krg or datetime.now(KRG_TZ)
+    now_utc = now_utc or datetime.now(timezone.utc)
+    logger.info("Starting synchronization for %s in %s (KRG: %s)", PROFILE_USERNAME, site_dir, now_krg.strftime("%Y-%m-%d %H:%M:%S"))
+
     state = load_state(state_file_path)
     processed_posts = state.get("processed_posts", {})
-    now_krg = datetime.now(KRG_TZ)
-    logger.info("Current Karaganda time: %s", now_krg.strftime("%Y-%m-%d %H:%M:%S"))
+    updated_posts = dict(processed_posts)
 
-    L = create_instaloader_context()
-    timeline_posts = fetch_timeline_posts(L, limit=args.limit)
+    # 1. Load local schedule.json & existing HTML games
+    local_games, schedule_meta = load_local_schedule(schedule_file_path, now_krg)
+    existing_html_games = parse_existing_html_games(original_html, now_krg)
+    default_season = schedule_meta.get("season") or DEFAULT_SEASON
 
-    announcements: List[Dict[str, Any]] = []
+    # 2. Fetch Instagram posts (unless local_only)
+    timeline_posts: List[Dict[str, Any]] = []
+    fetch_meta: Dict[str, Any] = {"ok": True, "method": "skipped", "session_expired": False, "error": None}
+    user_agent = USER_AGENT_FALLBACK
+
+    if not local_only:
+        if fetcher is not None:
+            timeline_posts, fetch_meta = fetcher(limit=limit)
+        else:
+            timeline_posts, fetch_meta = fetch_timeline_posts(limit=limit)
+
+    alert_sent = maybe_notify_sync_health(state, fetch_meta, now_utc=now_utc, dry_run=dry_run)
+
+    ig_announcements: List[Dict[str, Any]] = []
     results_list: List[Dict[str, Any]] = []
     standings_list: List[Dict[str, Any]] = []
-    updated_posts = dict(processed_posts)
-    user_agent = getattr(L.context, "user_agent", USER_AGENT_FALLBACK)
+    latest_summary_url = schedule_meta.get("instagram_schedule_url") or state.get("latest_schedule_url")
 
-    if not timeline_posts:
-        # Even when Instagram blocks datacenter IPs, prune expired games already listed in index.html
-        existing_games = parse_existing_html_games(original_html, now_krg)
-        active_announcements = merge_and_filter_announcements(existing_games, now_krg)
-        if len(active_announcements) == len(existing_games):
-            logger.info("Instagram unavailable and no expired games to prune. Exiting cleanly (0).")
-            sys.exit(0)
-        logger.info("Instagram unavailable, pruning %d expired game(s) locally.", len(existing_games) - len(active_announcements))
-    else:
-        for item in timeline_posts:
-            code = item["code"]
-            caption = item.get("caption", "")
-            post_type = classify_post(caption)
-            logger.info("Post %s classified as %s", code, post_type)
+    for item in timeline_posts:
+        code = item["code"]
+        caption = item.get("caption", "")
+        post_type = classify_post(caption)
+        logger.info("Post %s classified as %s", code, post_type)
 
-            if post_type == "ANNOUNCEMENT":
-                parsed_a = parse_announcement_item(item, site_dir, user_agent, now_krg)
-                announcements.append(parsed_a)
-                updated_posts[code] = {
-                    "type": "ANNOUNCEMENT",
-                    "date_utc": parsed_a["date_utc"],
-                    "title": parsed_a["title"],
-                    "date_str": parsed_a["date_str"],
-                    "image_path": parsed_a["image_path"],
-                }
-            elif post_type == "SCHEDULE_SUMMARY":
-                parsed_games = parse_schedule_summary_item(item, site_dir, user_agent, now_krg)
-                announcements.extend(parsed_games)
-                updated_posts[code] = {
-                    "type": "SCHEDULE_SUMMARY",
-                    "date_utc": item["date_utc"].isoformat(),
-                    "games_count": len(parsed_games),
-                }
-            elif post_type == "RESULTS":
-                parsed_r = parse_results_item(item, site_dir, user_agent)
-                results_list.append(parsed_r)
-                updated_posts[code] = {
-                    "type": "RESULTS",
-                    "date_utc": parsed_r["date_utc"],
-                    "title": parsed_r["title"],
-                    "image_path": parsed_r["image_path"],
-                }
-            elif post_type == "STANDINGS":
-                parsed_s = parse_standings_item(item)
+        if post_type == "ANNOUNCEMENT":
+            parsed_a = parse_announcement_item(item, site_dir, user_agent, now_krg, default_season=default_season)
+            ig_announcements.append(parsed_a)
+            updated_posts[code] = {
+                "type": "ANNOUNCEMENT",
+                "date_utc": parsed_a["date_utc"],
+                "title": parsed_a["title"],
+                "date_str": parsed_a["date_str"],
+                "image_path": parsed_a["image_path"],
+            }
+        elif post_type == "SCHEDULE_SUMMARY":
+            parsed_games = parse_schedule_summary_item(item, site_dir, user_agent, now_krg, default_season=default_season)
+            ig_announcements.extend(parsed_games)
+            if not latest_summary_url or parsed_games:
+                latest_summary_url = f"https://www.instagram.com/{PROFILE_USERNAME}/p/{code}/"
+            updated_posts[code] = {
+                "type": "SCHEDULE_SUMMARY",
+                "date_utc": item["date_utc"].isoformat(),
+                "games_count": len(parsed_games),
+            }
+        elif post_type == "RESULTS":
+            parsed_r = parse_results_item(item, site_dir, user_agent)
+            results_list.append(parsed_r)
+            updated_posts[code] = {
+                "type": "RESULTS",
+                "date_utc": parsed_r["date_utc"],
+                "title": parsed_r["title"],
+                "image_path": parsed_r["image_path"],
+            }
+        elif post_type == "STANDINGS":
+            parsed_s = parse_standings_item(item)
+            if parsed_s:
                 standings_list = parsed_s
-                updated_posts[code] = {
-                    "type": "STANDINGS",
-                    "date_utc": item["date_utc"].isoformat(),
-                    "teams_count": len(parsed_s),
-                }
-            else:
-                updated_posts[code] = {
-                    "type": post_type,
-                    "date_utc": item["date_utc"].isoformat(),
-                }
+            updated_posts[code] = {
+                "type": "STANDINGS",
+                "date_utc": item["date_utc"].isoformat(),
+                "teams_count": len(parsed_s),
+            }
+        else:
+            updated_posts[code] = {
+                "type": post_type,
+                "date_utc": item["date_utc"].isoformat(),
+            }
 
-        active_announcements = merge_and_filter_announcements(announcements, now_krg)
+    # 3. Merge all sources safely (schedule.json > IG announcement > IG summary > existing HTML)
+    combined_candidates = []
+    combined_candidates.extend(existing_html_games)
+    combined_candidates.extend(ig_announcements)
+    combined_candidates.extend(local_games)
 
-    logger.info("Active upcoming games found: %d -> %s", len(active_announcements), [a["data_game"] for a in active_announcements])
+    active_announcements = merge_and_filter_announcements(
+        combined_candidates,
+        now_krg=now_krg,
+        hidden_dates=schedule_meta.get("hidden_dates"),
+    )
+    logger.info(
+        "Active upcoming games (%d): %s",
+        len(active_announcements),
+        [a["data_game"] for a in active_announcements],
+    )
 
     html_content = original_html
 
-    # 0. Update Hero Poster & JSON-LD Event
+    # Update Hero Poster & JSON-LD Event
     featured_game = active_announcements[0] if active_announcements else None
     html_content = update_jsonld_event(html_content, featured_game)
     html_content, _ = update_delimited_block(
         html_content,
         "<!-- AUTOSYNC:HERO_POSTER_START -->",
         "<!-- AUTOSYNC:HERO_POSTER_END -->",
-        generate_hero_poster_html(featured_game),
+        generate_hero_poster_html(featured_game, default_season=default_season),
     )
 
-    # 1. Update Games & Booking Select Sections
+    # Update Schedule Header & Instagram Schedule Link (optional markers if present)
+    if "<!-- AUTOSYNC:SCHEDULE_HEAD_START -->" in html_content:
+        html_content, _ = update_delimited_block(
+            html_content,
+            "<!-- AUTOSYNC:SCHEDULE_HEAD_START -->",
+            "<!-- AUTOSYNC:SCHEDULE_HEAD_END -->",
+            generate_schedule_head_html(active_announcements),
+        )
+    if "<!-- AUTOSYNC:SCHEDULE_LINK_START -->" in html_content:
+        html_content, _ = update_delimited_block(
+            html_content,
+            "<!-- AUTOSYNC:SCHEDULE_LINK_START -->",
+            "<!-- AUTOSYNC:SCHEDULE_LINK_END -->",
+            generate_schedule_link_html(latest_summary_url),
+        )
+
+    # Update Games & Booking Select Sections
     html_content, _ = update_delimited_block(
         html_content,
         "<!-- AUTOSYNC:GAMES_START -->",
         "<!-- AUTOSYNC:GAMES_END -->",
-        generate_games_html(active_announcements),
+        generate_games_html(active_announcements, default_season=default_season),
     )
     html_content, _ = update_delimited_block(
         html_content,
         "<!-- AUTOSYNC:SELECT_GAMES_START -->",
         "<!-- AUTOSYNC:SELECT_GAMES_END -->",
-        generate_select_games_html(active_announcements),
+        generate_select_games_html(active_announcements, default_season=default_season),
     )
 
-    # 2. Update Results Section (preserve existing order from timeline: newest first)
     if results_list:
         html_content, _ = update_delimited_block(
             html_content,
@@ -1003,7 +1901,6 @@ def main():
             generate_results_html(results_list),
         )
 
-    # 3. Update Standings Section
     if standings_list:
         html_content, _ = update_delimited_block(
             html_content,
@@ -1012,21 +1909,127 @@ def main():
             generate_standings_html(standings_list),
         )
 
-    if args.dry_run:
+    html_changed = html_content != original_html
+    active_games_payload = build_active_games_payload(active_announcements)
+    prev_active_games = state.get("active_games")
+    prev_schedule_url = state.get("latest_schedule_url")
+    state_changed = (
+        html_changed
+        or prev_active_games != active_games_payload
+        or updated_posts != processed_posts
+        or (latest_summary_url and latest_summary_url != prev_schedule_url)
+        or alert_sent
+    )
+
+    if not dry_run:
+        if html_changed:
+            with open(index_html_path, "w", encoding="utf-8") as f:
+                f.write(html_content)
+            logger.info("Successfully updated %s", index_html_path)
+        else:
+            logger.info("index.html is already up-to-date.")
+
+        if state_changed:
+            state["version"] = 3
+            state["profile"] = PROFILE_USERNAME
+            state["last_sync_utc"] = now_utc.isoformat()
+            if latest_summary_url:
+                state["latest_schedule_url"] = latest_summary_url
+            state["active_games"] = active_games_payload
+            state["processed_posts"] = updated_posts
+            save_state(state_file_path, state)
+    else:
         logger.info("[DRY-RUN] Changes simulated successfully. No disk modifications made.")
+
+    return {
+        "html_changed": html_changed,
+        "active_games": active_games_payload,
+        "fetch_meta": fetch_meta,
+        "alert_sent": alert_sent,
+        "results_count": len(results_list),
+        "standings_count": len(standings_list),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Synchronize website schedule with Instagram and local schedule.json")
+    parser.add_argument("--site-dir", default=".", help="Root directory containing index.html, schedule.json, and assets/")
+    parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help="Number of recent Instagram posts to check")
+    parser.add_argument("--dry-run", action="store_true", help="Report proposed changes without writing to disk")
+    parser.add_argument("--local-only", "--skip-instagram", dest="local_only", action="store_true", help="Sync only from schedule.json and existing HTML without calling Instagram")
+    parser.add_argument("--force", action="store_true", help="Kept for CLI backward compatibility")
+    parser.add_argument("--list-games", action="store_true", help="List currently active upcoming games and exit")
+    parser.add_argument("--prune-schedule", action="store_true", help="Remove expired games from schedule.json before syncing")
+
+    # Quick manual schedule editing flags
+    parser.add_argument("--add-game", action="store_true", help="Add or update a game in schedule.json and sync")
+    parser.add_argument("--remove-game", metavar="DATE", help="Remove a game by date (YYYY-MM-DD or DD.MM) from schedule.json")
+    parser.add_argument("--date", help="Game date for --add-game (e.g. 2027-01-05 or '05 января')")
+    parser.add_argument("--title", help="Game title for --add-game")
+    parser.add_argument("--time", default=DEFAULT_TIME, help="Game time for --add-game (default: 19:30)")
+    parser.add_argument("--tag", help="Subtitle/tag line for --add-game")
+    parser.add_argument("--category", choices=["season", "special", "anime", "franchise"], help="Filter category for --add-game")
+    parser.add_argument("--price", default=DEFAULT_PRICE, help="Ticket price for --add-game (default: '3 000 ₸')")
+    parser.add_argument("--desc", help="Game description for --add-game")
+    parser.add_argument("--image", help="Relative image path for --add-game (e.g. assets/images/poster.jpg)")
+
+    args = parser.parse_args()
+    site_dir = os.path.abspath(args.site_dir)
+    schedule_path = os.path.join(site_dir, "schedule.json")
+    now_krg = datetime.now(KRG_TZ)
+
+    if args.list_games:
+        index_html_path = os.path.join(site_dir, "index.html")
+        with open(index_html_path, "r", encoding="utf-8") as f:
+            existing = parse_existing_html_games(f.read(), now_krg)
+        local_games, meta = load_local_schedule(schedule_path, now_krg)
+        active = merge_and_filter_announcements(existing + local_games, now_krg, hidden_dates=meta.get("hidden_dates"))
+        if not active:
+            print("Активных предстоящих игр нет.")
+        else:
+            for idx, g in enumerate(active, start=1):
+                print(f"{idx}. [{g['date_key']}] {g['day_name']}, {g['date_str']} {g['time_str']} — {g['title']} ({g['price']}) [{g['source']}]")
         sys.exit(0)
 
-    if html_content != original_html:
-        with open(index_html_path, "w", encoding="utf-8") as f:
-            f.write(html_content)
-        logger.info("Successfully updated %s", index_html_path)
-    else:
-        logger.info("index.html is already up-to-date with current Instagram content.")
+    if args.add_game:
+        if not args.date or not args.title:
+            parser.error("--add-game требует аргументы --date и --title")
+        entry = upsert_schedule_json_game(
+            schedule_path=schedule_path,
+            date_str=args.date,
+            title=args.title,
+            now_krg=now_krg,
+            time_str=args.time,
+            tag=args.tag,
+            category=args.category,
+            price=args.price,
+            desc=args.desc,
+            image=args.image,
+        )
+        logger.info("Upserted game in schedule.json: %s — %s", entry["date"], entry["title"])
+        args.local_only = True
 
-    state["version"] = 2
-    state["last_sync_utc"] = datetime.now(timezone.utc).isoformat()
-    state["processed_posts"] = updated_posts
-    save_state(state_file_path, state)
+    if args.remove_game:
+        removed = remove_schedule_json_game(schedule_path, args.remove_game, now_krg)
+        logger.info("Removed game %s from schedule.json: %s", args.remove_game, removed)
+        args.local_only = True
+
+    if args.prune_schedule:
+        pruned = prune_schedule_json(schedule_path, now_krg)
+        logger.info("Pruned %d expired game(s) from schedule.json", pruned)
+
+    try:
+        run_sync(
+            site_dir=site_dir,
+            limit=args.limit,
+            dry_run=args.dry_run,
+            local_only=args.local_only,
+            now_krg=now_krg,
+        )
+    except FileNotFoundError as exc:
+        logger.error("%s", exc)
+        sys.exit(1)
+
     logger.info("Synchronization completed successfully.")
 
 
