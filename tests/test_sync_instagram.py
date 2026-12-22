@@ -545,5 +545,96 @@ class TestPhotoReportsAndCarousels(unittest.TestCase):
         self.assertIn("assets/images/p3.jpg", updated)
 
 
+class TestInstagramGraphAPI(unittest.TestCase):
+    def test_graph_api_instagram_login_carousel_and_video_thumbnail(self):
+        captured = {}
+        graph_payload = {
+            "data": [
+                {
+                    "id": "17999999999999901",
+                    "caption": "Итоги S02E07 🎬\n🥇 ДНК\n🥈 Heavy Mental\n🥉 Неудержимые Белки",
+                    "media_type": "CAROUSEL_ALBUM",
+                    "media_url": "https://cdn.example/cover.jpg",
+                    "permalink": "https://www.instagram.com/p/DgGraph07/",
+                    "timestamp": "2026-12-23T18:30:00+0000",
+                    "children": {
+                        "data": [
+                            {"id": "1", "media_type": "IMAGE", "media_url": "https://cdn.example/cover.jpg"},
+                            {"id": "2", "media_type": "IMAGE", "media_url": "https://cdn.example/place1.jpg"},
+                            {"id": "3", "media_type": "VIDEO", "media_url": "https://cdn.example/clip.mp4", "thumbnail_url": "https://cdn.example/place2_thumb.jpg"},
+                            {"id": "4", "media_type": "IMAGE", "media_url": "https://cdn.example/place3.jpg"},
+                        ]
+                    },
+                },
+                {
+                    "id": "17999999999999902",
+                    "caption": "Анонс рилс",
+                    "media_type": "VIDEO",
+                    "media_url": "https://cdn.example/reel.mp4",
+                    "thumbnail_url": "https://cdn.example/reel_thumb.jpg",
+                    "permalink": "https://www.instagram.com/reel/DgReel99/",
+                    "timestamp": "2026-12-22T12:00:00Z",
+                },
+            ]
+        }
+
+        def fake_http_get(url, headers, cookies=None, timeout=15):
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["cookies"] = cookies
+            return 200, graph_payload, ""
+
+        with mock.patch.object(sync, "_http_get_json", side_effect=fake_http_get):
+            posts, meta = sync.fetch_timeline_posts(limit=10, access_token="IGAA_test_token_123")
+
+        self.assertTrue(meta["ok"])
+        self.assertEqual(meta["method"], "graph_api_instagram")
+        self.assertIn("https://graph.instagram.com/v22.0/me/media?", captured["url"])
+        self.assertNotIn("IGAA_test_token_123", captured["url"])
+        self.assertEqual(captured["headers"]["Authorization"], "Bearer IGAA_test_token_123")
+        self.assertIsNone(captured["cookies"])
+
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[0]["code"], "DgGraph07")
+        self.assertEqual(posts[0]["typename"], "GraphSidecar")
+        self.assertEqual(
+            posts[0]["slide_urls"],
+            [
+                "https://cdn.example/cover.jpg",
+                "https://cdn.example/place1.jpg",
+                "https://cdn.example/place2_thumb.jpg",
+                "https://cdn.example/place3.jpg",
+            ],
+        )
+        # Video post must use thumbnail_url, never the .mp4 media_url
+        self.assertEqual(posts[1]["code"], "DgReel99")
+        self.assertEqual(posts[1]["display_uri"], "https://cdn.example/reel_thumb.jpg")
+
+    def test_graph_api_facebook_login_routes_with_user_id_and_handles_expiry(self):
+        captured = {}
+
+        def fake_http_get(url, headers, cookies=None, timeout=15):
+            captured["url"] = url
+            return 400, {"error": {"message": "Error validating access token: Session has expired", "code": 190}}, "HTTP 400"
+
+        with mock.patch.object(sync, "_http_get_json", side_effect=fake_http_get):
+            posts, meta = sync._fetch_via_graph_api(limit=5, access_token="EAAB_fb_token", user_id="17841400000123")
+
+        self.assertEqual(posts, [])
+        self.assertFalse(meta["ok"])
+        self.assertTrue(meta["token_expired"])
+        self.assertIn("https://graph.facebook.com/v22.0/17841400000123/media?", captured["url"])
+
+        state = {"processed_posts": {}}
+        with mock.patch.object(sync, "send_telegram_alert", return_value=True) as mock_tg:
+            sent = sync.maybe_notify_sync_health(
+                state,
+                {"ok": False, "method": "failed", "token_expired": True, "error": meta["error"]},
+                now_utc=datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc),
+            )
+        self.assertTrue(sent)
+        self.assertIn("INSTAGRAM_ACCESS_TOKEN", mock_tg.call_args[0][0])
+
+
 if __name__ == "__main__":
     unittest.main()

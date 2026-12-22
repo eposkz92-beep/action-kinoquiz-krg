@@ -257,9 +257,14 @@ def _http_get_json(url: str, headers: Dict[str, str], cookies: Optional[Dict[str
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("Location", "")
                 return resp.status_code, None, f"Redirected ({resp.status_code}) to {loc}"
+            parsed_json = None
+            try:
+                parsed_json = resp.json()
+            except Exception:
+                parsed_json = None
             if resp.status_code != 200:
-                return resp.status_code, None, f"HTTP {resp.status_code}"
-            return 200, resp.json(), ""
+                return resp.status_code, parsed_json if isinstance(parsed_json, dict) else None, f"HTTP {resp.status_code}"
+            return 200, parsed_json if isinstance(parsed_json, dict) else None, ""
         except Exception as exc:
             return 0, None, str(exc)
 
@@ -271,11 +276,22 @@ def _http_get_json(url: str, headers: Dict[str, str], cookies: Optional[Dict[str
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             body = resp.read().decode("utf-8", errors="replace")
+            parsed_json = None
+            try:
+                parsed_json = json.loads(body)
+            except Exception:
+                parsed_json = None
             if status != 200:
-                return status, None, f"HTTP {status}"
-            return 200, json.loads(body), ""
+                return status, parsed_json if isinstance(parsed_json, dict) else None, f"HTTP {status}"
+            return 200, parsed_json if isinstance(parsed_json, dict) else None, ""
     except urllib.error.HTTPError as exc:
-        return exc.code, None, f"HTTP {exc.code}"
+        parsed_json = None
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            parsed_json = json.loads(err_body)
+        except Exception:
+            parsed_json = None
+        return exc.code, parsed_json if isinstance(parsed_json, dict) else None, f"HTTP {exc.code}"
     except Exception as exc:
         return 0, None, str(exc)
 
@@ -338,57 +354,161 @@ def _ig_web_headers() -> Dict[str, str]:
     }
 
 
-def _parse_feed_items_payload(payload: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
-    """Extracts normalized timeline posts from www.instagram.com/api/v1/feed/user/{username}/username/ JSON."""
-    items = (payload or {}).get("items") or []
+def _parse_iso_timestamp(ts_str: str) -> datetime:
+    """Parses Meta Graph API ISO-8601 timestamps (e.g. '2026-12-16T18:00:00+0000' or '...Z')."""
+    if not ts_str:
+        return datetime.now(timezone.utc)
+    norm = ts_str.strip()
+    if norm.endswith("Z"):
+        norm = norm[:-1] + "+00:00"
+    elif re.search(r"[+-]\d{4}$", norm):
+        norm = norm[:-2] + ":" + norm[-2:]
+    try:
+        dt = datetime.fromisoformat(norm)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return datetime.now(timezone.utc)
+
+
+def _extract_shortcode_from_permalink(permalink: str, fallback_id: str) -> str:
+    """Extracts Instagram URL shortcode from permalink so records deduplicate with existing state."""
+    if permalink:
+        m = re.search(r"/(?:p|reel|tv)/([^/?#]+)/?", permalink)
+        if m:
+            return m.group(1)
+    return str(fallback_id)
+
+
+def _parse_graph_api_payload(payload: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
+    """
+    Normalizes Instagram Graph API /{user_id|me}/media response into timeline items.
+    Handles IMAGE, VIDEO (uses thumbnail_url instead of MP4 media_url), and CAROUSEL_ALBUM children.
+    """
+    items = (payload or {}).get("data") or []
     posts: List[Dict[str, Any]] = []
     for idx, item in enumerate(items[:limit]):
         if not isinstance(item, dict):
             continue
-        code = item.get("code") or item.get("shortcode")
+        raw_id = str(item.get("id") or "").strip()
+        permalink = str(item.get("permalink") or "").strip()
+        code = _extract_shortcode_from_permalink(permalink, raw_id)
         if not code:
             continue
-        cap_obj = item.get("caption")
-        caption_text = cap_obj.get("text", "") if isinstance(cap_obj, dict) else (cap_obj if isinstance(cap_obj, str) else "")
-        acc_caption = item.get("accessibility_caption") or ""
-        taken_ts = item.get("taken_at") or item.get("taken_at_timestamp")
-        if taken_ts:
-            post_dt = datetime.fromtimestamp(int(taken_ts), tz=timezone.utc)
-        else:
-            post_dt = parse_accessibility_date(acc_caption)
 
-        slide_urls = _extract_slide_urls(item)
+        media_type = str(item.get("media_type") or "IMAGE").upper()
+        slide_urls: List[str] = []
+
+        def _pick_img(obj: Dict[str, Any]) -> Optional[str]:
+            mtype = str(obj.get("media_type") or "IMAGE").upper()
+            if mtype == "VIDEO":
+                return obj.get("thumbnail_url") or None
+            return obj.get("media_url") or obj.get("thumbnail_url") or None
+
+        if media_type == "CAROUSEL_ALBUM":
+            children = (item.get("children") or {}).get("data") or []
+            for ch in children:
+                if isinstance(ch, dict):
+                    u = _pick_img(ch)
+                    if u and u not in slide_urls:
+                        slide_urls.append(u)
+
+        cover = _pick_img(item)
+        if cover and cover not in slide_urls:
+            slide_urls.insert(0, cover) if not slide_urls else slide_urls.append(cover)
+
+        typename = (
+            "GraphSidecar"
+            if media_type == "CAROUSEL_ALBUM"
+            else ("GraphVideo" if media_type == "VIDEO" else "GraphImage")
+        )
         posts.append({
             "index": idx,
             "code": code,
-            "typename": "GraphSidecar" if item.get("carousel_media") else "GraphImage",
-            "caption": caption_text,
-            "accessibility_caption": acc_caption,
+            "typename": typename,
+            "caption": str(item.get("caption") or ""),
+            "accessibility_caption": "",
             "display_uri": slide_urls[0] if slide_urls else "",
-            "slide_urls": slide_urls,
-            "date_utc": post_dt,
+            "slide_urls": slide_urls[:6],
+            "date_utc": _parse_iso_timestamp(str(item.get("timestamp") or "")),
+            "permalink": permalink or f"https://www.instagram.com/{PROFILE_USERNAME}/p/{code}/",
         })
     return posts
 
 
-def _fetch_via_web_feed(limit: int, session_id: Optional[str] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Fetches recent posts via Instagram's authenticated web feed endpoint on www.instagram.com."""
-    url = f"https://www.instagram.com/api/v1/feed/user/{PROFILE_USERNAME}/username/?count={limit}"
-    cookies = _build_ig_cookies(session_id)
-    status, payload, err = _http_get_json(url, headers=_ig_web_headers(), cookies=cookies, timeout=15)
+def _fetch_via_graph_api(
+    limit: int,
+    access_token: str,
+    user_id: Optional[str] = None,
+    api_version: str = "v22.0",
+    graph_host: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Fetches posts via the official Instagram Graph API.
+    Supports both:
+    - Instagram API with Instagram Login: graph.instagram.com/v22.0/me/media (IG... token)
+    - Instagram API with Facebook Login / System User: graph.facebook.com/v22.0/{ig_user_id}/media (EAA... token)
+    """
+    token = (access_token or "").strip()
+    if not token:
+        return [], {"ok": False, "token_expired": False, "error": "Missing INSTAGRAM_ACCESS_TOKEN"}
 
-    if status == 200 and isinstance(payload, dict):
-        posts = _parse_feed_items_payload(payload, limit=limit)
+    uid = (user_id or "").strip()
+    host = (graph_host or "").strip()
+    if not host:
+        if token.startswith("EAA"):
+            if not uid:
+                return [], {
+                    "ok": False,
+                    "token_expired": False,
+                    "error": "Facebook Graph token (EAA...) requires INSTAGRAM_USER_ID",
+                }
+            host = "graph.facebook.com"
+        else:
+            host = "graph.instagram.com"
+
+    endpoint_user = uid if uid else "me"
+    fields = "id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,children{id,media_type,media_url,thumbnail_url}"
+    qs = urllib.parse.urlencode({"fields": fields, "limit": str(limit)})
+    url = f"https://{host}/{api_version}/{endpoint_user}/media?{qs}"
+
+    headers = {
+        "User-Agent": USER_AGENT_FALLBACK,
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    status, payload, err = _http_get_json(url, headers=headers, cookies=None, timeout=15)
+
+    if status == 200 and isinstance(payload, dict) and "data" in payload:
+        posts = _parse_graph_api_payload(payload, limit=limit)
+        method_name = "graph_api_facebook" if "facebook" in host else "graph_api_instagram"
         if posts:
-            return posts, {"ok": True, "session_expired": False, "error": None}
-        msg = payload.get("message") or "Empty items in web_feed"
-        return [], {"ok": False, "session_expired": "login" in str(msg).lower(), "error": str(msg)}
+            return posts, {"ok": True, "method": method_name, "token_expired": False, "error": None}
+        return [], {"ok": False, "method": method_name, "token_expired": False, "error": "Graph API returned empty media list"}
 
-    err_lower = (err or "").lower()
-    session_expired = bool(
-        session_id and (status in (301, 302, 401, 403) or "login" in err_lower or "checkpoint" in err_lower)
-    )
-    return [], {"ok": False, "session_expired": session_expired, "error": err or f"HTTP {status}"}
+    err_obj = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
+    err_code = err_obj.get("code")
+    err_msg = err_obj.get("message") or err or f"HTTP {status}"
+    token_expired = bool(err_code == 190 or status in (401, 403) or "expired" in str(err_msg).lower() or "invalid oauth" in str(err_msg).lower())
+    detail = f"Graph API ({host}): {err_msg}" + (f" [code {err_code}]" if err_code else "")
+    return [], {"ok": False, "token_expired": token_expired, "error": detail}
+
+
+def refresh_instagram_token(access_token: str) -> Tuple[Optional[str], Optional[int], Optional[str]]:
+    """Refreshes a 60-day Instagram Login long-lived token via graph.instagram.com/refresh_access_token."""
+    token = (access_token or "").strip()
+    if not token:
+        return None, None, "INSTAGRAM_ACCESS_TOKEN is not set"
+    url = "https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token"
+    headers = {
+        "User-Agent": USER_AGENT_FALLBACK,
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    status, payload, err = _http_get_json(url, headers=headers, cookies=None, timeout=15)
+    if status == 200 and isinstance(payload, dict) and payload.get("access_token"):
+        return str(payload["access_token"]), int(payload.get("expires_in") or 0), None
+    err_obj = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
+    return None, None, str(err_obj.get("message") or err or f"HTTP {status}")
 
 
 def _parse_web_profile_info_payload(payload: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
@@ -536,40 +656,74 @@ def fetch_timeline_posts(
     L=None,
     limit: int = DEFAULT_LIMIT,
     session_id: Optional[str] = None,
+    access_token: Optional[str] = None,
+    user_id: Optional[str] = None,
+    graph_host: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Multi-strategy Instagram timeline fetch:
-    1. www.instagram.com/api/v1/feed/user/{username}/username/ with sessionid + ds_user_id
+    1. Official Instagram Graph API (INSTAGRAM_ACCESS_TOKEN — works reliably from GitHub Actions / any server IP)
     2. www.instagram.com/api/v1/users/web_profile_info/ with sessionid + ds_user_id
-    3. www.instagram.com/api/v1/users/web_profile_info/ anonymous (fallback if expired sessionid triggered redirect)
+    3. www.instagram.com/api/v1/users/web_profile_info/ anonymous
     4. Instaloader get_page_data with sessionid + ds_user_id
     5. Instaloader get_page_data anonymous
     """
+    if access_token is None:
+        access_token = os.environ.get("INSTAGRAM_ACCESS_TOKEN") or ""
+    access_token = access_token.strip() or None
+
+    if user_id is None:
+        user_id = os.environ.get("INSTAGRAM_USER_ID") or ""
+    user_id = user_id.strip() or None
+
+    if graph_host is None:
+        graph_host = os.environ.get("INSTAGRAM_GRAPH_HOST") or ""
+    graph_host = graph_host.strip() or None
+
     if session_id is None:
         session_id = os.environ.get("INSTAGRAM_SESSIONID") or ""
     session_id = session_id.strip() or None
 
     errors: List[str] = []
     saw_session_expired = False
+    saw_token_expired = False
 
-    # Strategy 1: www.instagram.com authenticated web feed API
-    if session_id:
-        posts, meta = _fetch_via_web_feed(limit=limit, session_id=session_id)
+    # Strategy 1 (Primary): Official Instagram Graph API
+    if access_token:
+        posts, meta = _fetch_via_graph_api(
+            limit=limit,
+            access_token=access_token,
+            user_id=user_id,
+            graph_host=graph_host,
+        )
         if posts:
-            logger.info("Retrieved %d posts via www web_feed (session) for @%s", len(posts), PROFILE_USERNAME)
-            return posts, {"ok": True, "method": "web_feed_session", "session_expired": False, "error": None}
-        if meta.get("session_expired"):
-            saw_session_expired = True
-            logger.warning("INSTAGRAM_SESSIONID rejected on web_feed: %s", meta.get("error"))
+            method = meta.get("method", "graph_api")
+            logger.info("Retrieved %d posts via official %s for @%s", len(posts), method, PROFILE_USERNAME)
+            return posts, {
+                "ok": True,
+                "method": method,
+                "session_expired": False,
+                "token_expired": False,
+                "error": None,
+            }
+        if meta.get("token_expired"):
+            saw_token_expired = True
+            logger.warning("INSTAGRAM_ACCESS_TOKEN expired/invalid on Graph API: %s", meta.get("error"))
         if meta.get("error"):
-            errors.append(f"web_feed(session): {meta['error']}")
+            errors.append(meta["error"])
 
     # Strategy 2: www.instagram.com web_profile_info (authenticated)
     if session_id:
         posts, meta = _fetch_via_web_profile_info(limit=limit, session_id=session_id, host="www.instagram.com")
         if posts:
             logger.info("Retrieved %d posts via www web_profile_info (session) for @%s", len(posts), PROFILE_USERNAME)
-            return posts, {"ok": True, "method": "web_profile_info_session", "session_expired": False, "error": None}
+            return posts, {
+                "ok": True,
+                "method": "web_profile_info_session",
+                "session_expired": False,
+                "token_expired": saw_token_expired,
+                "error": None,
+            }
         if meta.get("session_expired"):
             saw_session_expired = True
             logger.warning("INSTAGRAM_SESSIONID appears expired/invalid on web_profile_info: %s", meta.get("error"))
@@ -584,6 +738,7 @@ def fetch_timeline_posts(
             "ok": True,
             "method": "web_profile_info_anon",
             "session_expired": saw_session_expired,
+            "token_expired": saw_token_expired,
             "error": None,
         }
     if meta.get("error"):
@@ -595,7 +750,13 @@ def fetch_timeline_posts(
         posts, meta = _fetch_via_instaloader(ctx, limit=limit)
         if posts:
             logger.info("Retrieved %d posts via instaloader for @%s", len(posts), PROFILE_USERNAME)
-            return posts, {"ok": True, "method": "instaloader_session", "session_expired": False, "error": None}
+            return posts, {
+                "ok": True,
+                "method": "instaloader_session",
+                "session_expired": False,
+                "token_expired": saw_token_expired,
+                "error": None,
+            }
         if meta.get("session_expired") and session_id:
             saw_session_expired = True
         if meta.get("error"):
@@ -611,6 +772,7 @@ def fetch_timeline_posts(
                 "ok": True,
                 "method": "instaloader_anon",
                 "session_expired": saw_session_expired,
+                "token_expired": saw_token_expired,
                 "error": None,
             }
         if meta.get("error"):
@@ -622,6 +784,7 @@ def fetch_timeline_posts(
         "ok": False,
         "method": "failed",
         "session_expired": saw_session_expired,
+        "token_expired": saw_token_expired,
         "error": combined_error,
     }
 
@@ -661,7 +824,7 @@ def maybe_notify_sync_health(
 ) -> bool:
     """
     Tracks consecutive Instagram sync failures in state and sends a throttled Telegram alert
-    (at most once per ALERT_COOLDOWN_HOURS) when Instagram fails or INSTAGRAM_SESSIONID expires.
+    (at most once per ALERT_COOLDOWN_HOURS) when Instagram fails or token/session expires.
     Returns True if an alert was sent.
     """
     if fetch_meta.get("method") == "skipped":
@@ -670,7 +833,7 @@ def maybe_notify_sync_health(
     alert_sent = False
     had_prior_alert = bool(state.get("last_ig_alert_utc"))
 
-    if fetch_meta.get("ok") and not fetch_meta.get("session_expired"):
+    if fetch_meta.get("ok") and not fetch_meta.get("session_expired") and not fetch_meta.get("token_expired"):
         if state.get("instagram_fetch_failures", 0) > 0 and had_prior_alert and not dry_run:
             send_telegram_alert(
                 "✅ <b>Автосинхронизация Instagram восстановлена!</b>\n\n"
@@ -682,7 +845,7 @@ def maybe_notify_sync_health(
         state["last_ig_alert_utc"] = None
         return alert_sent
 
-    # Either total failure or session_expired warning
+    # Either total failure or expired token/session warning
     if not fetch_meta.get("ok"):
         state["instagram_fetch_failures"] = int(state.get("instagram_fetch_failures") or 0) + 1
         state["last_ig_error"] = fetch_meta.get("error")
@@ -702,11 +865,19 @@ def maybe_notify_sync_health(
             should_alert = True
 
     if should_alert and not dry_run:
-        if fetch_meta.get("session_expired") and fetch_meta.get("ok"):
+        if fetch_meta.get("token_expired"):
+            err_snip = html.escape(str(fetch_meta.get("error") or "OAuth token expired")[:240])
+            msg = (
+                "⚠️ <b>Токен Instagram Graph API истёк</b>\n\n"
+                f"Ошибка: <code>{err_snip}</code>\n\n"
+                "💡 <b>Что делать:</b> обновите секрет <code>INSTAGRAM_ACCESS_TOKEN</code> в GitHub Actions Secrets "
+                "(или используйте бессрочный System User токен Meta)."
+            )
+        elif fetch_meta.get("session_expired") and fetch_meta.get("ok"):
             msg = (
                 "⚠️ <b>INSTAGRAM_SESSIONID протух</b>\n\n"
                 f"Синхронизация с @{PROFILE_USERNAME} сработала через анонимный fallback, но cookie-сессия устарела.\n"
-                "Обновите секрет <code>INSTAGRAM_SESSIONID</code> в GitHub Actions Secrets."
+                "Рекомендуем настроить официальный <code>INSTAGRAM_ACCESS_TOKEN</code> (Instagram Graph API) в GitHub Secrets."
             )
         else:
             reason = (
@@ -720,8 +891,8 @@ def maybe_notify_sync_health(
                 f"Причина: {reason}.\n"
                 f"Попыток подряд: <b>{state.get('instagram_fetch_failures', 1)}</b>\n"
                 f"Ошибка: <code>{err_snip}</code>\n\n"
-                "💡 <b>Что делать:</b> обновите <code>INSTAGRAM_SESSIONID</code> в GitHub Secrets "
-                "или добавьте игры вручную в <code>schedule.json</code>."
+                "💡 <b>Что делать:</b> добавьте официальный <code>INSTAGRAM_ACCESS_TOKEN</code> (Instagram Graph API) "
+                "в GitHub Secrets или обновите игры/фотоотчёты в <code>schedule.json</code>."
             )
         if send_telegram_alert(msg):
             state["last_ig_alert_utc"] = now_utc.isoformat()
