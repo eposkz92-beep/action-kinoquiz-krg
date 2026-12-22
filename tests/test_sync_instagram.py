@@ -74,10 +74,36 @@ MINIMAL_INDEX_HTML = """<!doctype html>
     <tr><td>old</td></tr>
     <!-- AUTOSYNC:STANDINGS_END -->
   </tbody></table>
+  <div class="editorial-duo">
+    <!-- AUTOSYNC:EDITORIAL_START -->
+    <a class="editorial-frame" href="#">old editorial</a>
+    <!-- AUTOSYNC:EDITORIAL_END -->
+  </div>
   <div id="results">
     <!-- AUTOSYNC:RESULTS_START -->
-    <article>old</article>
+        <article class="result-card">
+          <div class="result-img-wrap">
+            <span class="result-badge">07 ноября · Сезон 02 Эпизод 04</span>
+            <img src="assets/images/result-20261107-OldCode1-0.jpg" alt="Итоги 4 игры: Halloween Vibes 🎃" width="960" height="720" loading="lazy">
+          </div>
+          <div class="result-body">
+            <h3>Итоги 4 игры: Halloween Vibes 🎃</h3>
+            <div class="result-podium">
+              <div><span>1 место:</span> <b>ДНК</b></div>
+              <div><span>2 место:</span> <b>Heavy Mental</b></div>
+              <div><span>3 место:</span> <b>Неудержимые Белки</b></div>
+            </div>
+            <a class="btn subtle full" href="https://www.instagram.com/action_kinoquiz_krg/p/OldCode1/" target="_blank" rel="noopener">
+              Смотреть фотоотчёт ↗
+            </a>
+          </div>
+        </article>
     <!-- AUTOSYNC:RESULTS_END -->
+  </div>
+  <div class="gallery">
+    <!-- AUTOSYNC:GALLERY_START -->
+    <a class="gal-card" href="#">old gallery</a>
+    <!-- AUTOSYNC:GALLERY_END -->
   </div>
   <select id="game">
     <!-- AUTOSYNC:SELECT_GAMES_START -->
@@ -374,6 +400,149 @@ class TestEndToEndSyncAndCliHelpers(unittest.TestCase):
             after = f.read()
         self.assertEqual(before, after)
         self.assertFalse(os.path.exists(os.path.join(self.tmp_dir, "instagram_state.json")))
+
+
+class TestPhotoReportsAndCarousels(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix="kq_photos_")
+        with open(os.path.join(self.tmp_dir, "index.html"), "w", encoding="utf-8") as f:
+            f.write(MINIMAL_INDEX_HTML)
+        self.now_krg = datetime(2026, 12, 21, 15, 0, tzinfo=sync.KRG_TZ)
+        self.now_utc = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_extract_slide_urls_sidecar_and_carousel_media(self):
+        sidecar_node = {
+            "display_url": "https://cdn.example/cover.jpg",
+            "edge_sidecar_to_children": {
+                "edges": [
+                    {"node": {"display_url": "https://cdn.example/cover.jpg"}},
+                    {"node": {"display_url": "https://cdn.example/p1.jpg"}},
+                    {"node": {"display_url": "https://cdn.example/p2.jpg"}},
+                    {"node": {"display_url": "https://cdn.example/p3.jpg"}},
+                ]
+            },
+        }
+        self.assertEqual(
+            sync._extract_slide_urls(sidecar_node),
+            [
+                "https://cdn.example/cover.jpg",
+                "https://cdn.example/p1.jpg",
+                "https://cdn.example/p2.jpg",
+                "https://cdn.example/p3.jpg",
+            ],
+        )
+
+        polaris_node = {
+            "carousel_media": [
+                {"image_versions2": {"candidates": [{"url": "https://cdn.example/c0.jpg"}]}},
+                {"image_versions2": {"candidates": [{"url": "https://cdn.example/c1.jpg"}]}},
+            ]
+        }
+        self.assertEqual(
+            sync._extract_slide_urls(polaris_node),
+            ["https://cdn.example/c0.jpg", "https://cdn.example/c1.jpg"],
+        )
+
+    def test_instagram_carousel_updates_all_three_photo_blocks_and_preserves_older_cards(self):
+        def fake_download(url, dest_path, ua):
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            with open(dest_path, "wb") as f:
+                f.write(b"\xff\xd8" + b"0" * 1200)
+            return True
+
+        def fake_fetcher(limit=12):
+            posts = [
+                {
+                    "code": "NewDec16Res",
+                    "caption": (
+                        "Итоги S02E06 🎬\n"
+                        "🥇 Heavy Mental\n"
+                        "🥈 ДНК\n"
+                        "🥉 Ошиблись дверью"
+                    ),
+                    "display_uri": "https://cdn.example/hall.jpg",
+                    "slide_urls": [
+                        "https://cdn.example/hall.jpg",
+                        "https://cdn.example/win1.jpg",
+                        "https://cdn.example/win2.jpg",
+                        "https://cdn.example/win3.jpg",
+                    ],
+                    "date_utc": datetime(2026, 12, 16, 18, 0, tzinfo=timezone.utc),
+                }
+            ]
+            return posts, {"ok": True, "method": "web_profile_info_session", "session_expired": False, "error": None}
+
+        with mock.patch.object(sync, "download_media", side_effect=fake_download):
+            res = sync.run_sync(
+                site_dir=self.tmp_dir,
+                local_only=False,
+                now_krg=self.now_krg,
+                now_utc=self.now_utc,
+                fetcher=fake_fetcher,
+            )
+
+        self.assertTrue(res["html_changed"])
+        self.assertEqual(res["results_count"], 2)  # 1 new IG + 1 preserved existing HTML card
+
+        with open(os.path.join(self.tmp_dir, "index.html"), "r", encoding="utf-8") as f:
+            updated = f.read()
+
+        # Editorial Duo updated to latest winner + hall photo
+        self.assertIn("Первое место — Heavy Mental", updated)
+        self.assertIn("assets/images/result-20261216-NewDec16Res-1.jpg", updated)
+        self.assertIn("assets/images/result-20261216-NewDec16Res-0.jpg", updated)
+
+        # Results Grid contains BOTH new S02E06 and preserved OldCode1
+        self.assertIn("Итоги 6 игры: Сезон 02 Эпизод 06", updated)
+        self.assertIn("Итоги 4 игры: Halloween Vibes", updated)
+
+        # Gallery podium updated to all 3 new winners with distinct carousel slides
+        self.assertIn("<h3>1 место: Heavy Mental</h3>", updated)
+        self.assertIn("<h3>2 место: ДНК</h3>", updated)
+        self.assertIn("<h3>3 место: Ошиблись дверью</h3>", updated)
+        self.assertIn("assets/images/result-20261216-NewDec16Res-2.jpg", updated)
+        self.assertIn("assets/images/result-20261216-NewDec16Res-3.jpg", updated)
+
+    def test_schedule_json_photo_reports_override_local_only(self):
+        sched = {
+            "version": 1,
+            "games": [],
+            "photo_reports": [
+                {
+                    "shortcode": "ManualRep01",
+                    "date_utc": "2026-12-20T18:00:00+00:00",
+                    "badge": "15 декабря · Спецформат",
+                    "title": "Итоги: Superaction «Обо всём» 🔥",
+                    "podium": ["Лё Шифр", "ДНК", "MALUBULUL"],
+                    "image": "assets/images/custom-cover.jpg",
+                    "hall_image": "assets/images/custom-hall.jpg",
+                    "podium_images": [
+                        "assets/images/p1.jpg",
+                        "assets/images/p2.jpg",
+                        "assets/images/p3.jpg",
+                    ],
+                }
+            ],
+        }
+        with open(os.path.join(self.tmp_dir, "schedule.json"), "w", encoding="utf-8") as f:
+            json.dump(sched, f, ensure_ascii=False)
+
+        res = sync.run_sync(
+            site_dir=self.tmp_dir,
+            local_only=True,
+            now_krg=self.now_krg,
+            now_utc=self.now_utc,
+        )
+        self.assertTrue(res["html_changed"])
+        with open(os.path.join(self.tmp_dir, "index.html"), "r", encoding="utf-8") as f:
+            updated = f.read()
+        self.assertIn("Первое место — Лё Шифр", updated)
+        self.assertIn("assets/images/custom-hall.jpg", updated)
+        self.assertIn("<h3>1 место: Лё Шифр</h3>", updated)
+        self.assertIn("assets/images/p3.jpg", updated)
 
 
 if __name__ == "__main__":

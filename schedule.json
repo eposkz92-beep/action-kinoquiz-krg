@@ -25,5 +25,40 @@
       "desc": "Любимые зимние фильмы, новогодняя классика, праздничная атмосфера и подарки в последний вторник уходящего года.",
       "image": "assets/images/art-dec29-newyear.jpg"
     }
+  ],
+  "photo_reports": [
+    {
+      "shortcode": "DfdGpDnHE5G",
+      "date_utc": "2026-11-07T21:03:55+00:00",
+      "badge": "07 ноября · Сезон 02 Эпизод 04",
+      "title": "Итоги 4 игры: Halloween Vibes 🎃",
+      "podium": ["ДНК", "Heavy Mental", "Неудержимые Белки"],
+      "image": "assets/images/result-20261107-DfdGpDnHE5G-0.jpg",
+      "hall_image": "assets/images/result-20261107-DfdGpDnHE5G-0.jpg",
+      "podium_images": [
+        "assets/images/gal-team-dnk-halloween-4x3.jpg",
+        "assets/images/gal-team-heavy-mental-4x3.jpg",
+        "assets/images/gal-team-belki-4x3.jpg"
+      ],
+      "ig_url": "https://www.instagram.com/action_kinoquiz_krg/p/DfdGpDnHE5G/"
+    },
+    {
+      "shortcode": "DfdGPMHHEj2",
+      "date_utc": "2026-11-07T21:00:23+00:00",
+      "badge": "07 ноября · Спецвыпуск",
+      "title": "Итоги: Вселенная Гарри Поттера ⚡",
+      "podium": ["ДНК", "Prodigy моё сливочное пиво", "Те, кого нельзя было звать"],
+      "image": "assets/images/result-20261107-DfdGPMHHEj2-0.jpg",
+      "ig_url": "https://www.instagram.com/action_kinoquiz_krg/p/DfdGPMHHEj2/"
+    },
+    {
+      "shortcode": "DfdDXvBHFcF",
+      "date_utc": "2026-11-07T20:35:21+00:00",
+      "badge": "07 ноября · Сезон 02 Эпизод 03",
+      "title": "Итоги 3 игры: Сезон 02 Эпизод 03 🎬",
+      "podium": ["Heavy mental", "Неудержимые Белки", "ДНК"],
+      "image": "assets/images/result-20261107-DfdDXvBHFcF-0.jpg",
+      "ig_url": "https://www.instagram.com/action_kinoquiz_krg/p/DfdDXvBHFcF/"
+    }
   ]
 }

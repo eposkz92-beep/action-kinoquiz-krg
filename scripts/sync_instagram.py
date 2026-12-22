@@ -280,6 +280,35 @@ def _http_get_json(url: str, headers: Dict[str, str], cookies: Optional[Dict[str
         return 0, None, str(exc)
 
 
+def _extract_slide_urls(node: Dict[str, Any], max_slides: int = 6) -> List[str]:
+    """Extracts ordered unique image URLs from a single post or carousel node (web_profile_info & instaloader)."""
+    urls: List[str] = []
+
+    def _add(u: Optional[str]) -> None:
+        if u and isinstance(u, str) and u not in urls:
+            urls.append(u)
+
+    # 1. GraphSidecar / web_profile_info format
+    sidecar = (node.get("edge_sidecar_to_children") or {}).get("edges") or []
+    for edge in sidecar:
+        child = edge.get("node") if isinstance(edge, dict) else None
+        if isinstance(child, dict):
+            _add(child.get("display_url") or child.get("display_uri"))
+
+    # 2. Polaris / Instagram mobile-web carousel_media format
+    carousel = node.get("carousel_media") or []
+    for media in carousel:
+        if not isinstance(media, dict):
+            continue
+        candidates = (media.get("image_versions2") or {}).get("candidates") or []
+        best_url = candidates[0].get("url") if candidates and isinstance(candidates[0], dict) else None
+        _add(best_url or media.get("display_uri") or media.get("display_url"))
+
+    # 3. Single post / cover fallback
+    _add(node.get("display_url") or node.get("display_uri"))
+    return urls[:max_slides]
+
+
 def _parse_web_profile_info_payload(payload: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
     """Extracts normalized timeline posts from Instagram web_profile_info JSON payload."""
     user = (payload or {}).get("data", {}).get("user") or {}
@@ -307,13 +336,15 @@ def _parse_web_profile_info_payload(payload: Dict[str, Any], limit: int) -> List
         else:
             post_dt = parse_accessibility_date(acc_caption)
 
+        slide_urls = _extract_slide_urls(node)
         posts.append({
             "index": idx,
             "code": code,
             "typename": node.get("__typename", "GraphImage"),
             "caption": caption_text,
             "accessibility_caption": acc_caption,
-            "display_uri": node.get("display_url") or node.get("display_uri") or "",
+            "display_uri": node.get("display_url") or node.get("display_uri") or (slide_urls[0] if slide_urls else ""),
+            "slide_urls": slide_urls,
             "date_utc": post_dt,
         })
     return posts
@@ -405,13 +436,15 @@ def _fetch_via_instaloader(L, limit: int) -> Tuple[List[Dict[str, Any]], Dict[st
         else:
             post_dt = parse_accessibility_date(acc_caption)
 
+        slide_urls = _extract_slide_urls(node)
         posts_data.append({
             "index": idx,
             "code": code,
             "typename": node.get("__typename", "GraphImage"),
             "caption": caption_text,
             "accessibility_caption": acc_caption,
-            "display_uri": node.get("display_uri", ""),
+            "display_uri": node.get("display_uri", "") or (slide_urls[0] if slide_urls else ""),
+            "slide_urls": slide_urls,
             "date_utc": post_dt,
         })
 
@@ -958,30 +991,53 @@ def parse_results_item(item: Dict[str, Any], site_dir: str, user_agent: str) -> 
             team = re.sub(r"🥉|3\s*место", "", line, flags=re.IGNORECASE).replace(":", "").strip(" -—–")
             podium_entries.append({"label": "3 место:", "team": team})
 
-    existing_img = None
     images_dir = os.path.join(site_dir, "assets", "images")
-    if os.path.isdir(images_dir):
-        for fn in os.listdir(images_dir):
-            if f"-{code}-0.jpg" in fn:
-                existing_img = f"assets/images/{fn}"
-                break
+    raw_slides = [u for u in (item.get("slide_urls") or []) if u]
+    if not raw_slides and item.get("display_uri"):
+        raw_slides = [item["display_uri"]]
 
-    if existing_img:
-        image_rel_path = existing_img
+    downloaded_slides: List[str] = []
+    # Reuse any already-saved slides for this shortcode (result-YYYYMMDD-code-{i}.jpg)
+    for slide_idx in range(max(1, min(len(raw_slides), 4))):
+        existing_slide = None
+        if os.path.isdir(images_dir):
+            suffix = f"-{code}-{slide_idx}.jpg"
+            for fn in sorted(os.listdir(images_dir)):
+                if suffix in fn:
+                    existing_slide = f"assets/images/{fn}"
+                    break
+        if existing_slide:
+            downloaded_slides.append(existing_slide)
+        elif slide_idx < len(raw_slides):
+            rel_path = f"assets/images/result-{post_date.strftime('%Y%m%d')}-{code}-{slide_idx}.jpg"
+            abs_path = os.path.join(site_dir, rel_path)
+            if download_media(raw_slides[slide_idx], abs_path, user_agent):
+                downloaded_slides.append(rel_path)
+
+    image_rel_path = downloaded_slides[0] if downloaded_slides else "assets/images/gal-team-dnk-halloween-4x3.jpg"
+    hall_image = downloaded_slides[0] if downloaded_slides else image_rel_path
+
+    if len(downloaded_slides) >= 4:
+        podium_images = [downloaded_slides[1], downloaded_slides[2], downloaded_slides[3]]
+    elif len(downloaded_slides) == 3:
+        podium_images = [downloaded_slides[0], downloaded_slides[1], downloaded_slides[2]]
+    elif len(downloaded_slides) == 2:
+        podium_images = [downloaded_slides[1], downloaded_slides[0], downloaded_slides[1]]
     else:
-        image_rel_path = f"assets/images/result-{post_date.strftime('%Y%m%d')}-{code}-0.jpg"
-        image_abs_path = os.path.join(site_dir, image_rel_path)
-        if not download_media(item.get("display_uri", ""), image_abs_path, user_agent):
-            image_rel_path = "assets/images/gal-team-dnk-halloween-4x3.jpg"
+        podium_images = [image_rel_path, image_rel_path, image_rel_path]
 
     return {
         "shortcode": code,
+        "source": "instagram",
         "date_utc": post_date.isoformat(),
         "badge": badge,
         "title": title,
         "podium": podium_entries,
         "image_path": image_rel_path,
-        "ig_url": f"https://www.instagram.com/action_kinoquiz_krg/p/{code}/",
+        "hall_image": hall_image,
+        "podium_images": podium_images,
+        "slides": downloaded_slides,
+        "ig_url": f"https://www.instagram.com/{PROFILE_USERNAME}/p/{code}/",
     }
 
 
@@ -1071,6 +1127,7 @@ def load_local_schedule(schedule_path: str, now_krg: datetime) -> Tuple[List[Dic
         "default_price": DEFAULT_PRICE,
         "instagram_schedule_url": None,
         "hidden_dates": set(),
+        "photo_reports": [],
         "exists": False,
     }
     if not os.path.exists(schedule_path):
@@ -1150,6 +1207,58 @@ def load_local_schedule(schedule_path: str, now_krg: datetime) -> Tuple[List[Dic
             "data_game": str(entry.get("data_game") or f"{title} ({date_short} в {time_str})"),
         })
 
+    photo_reports: List[Dict[str, Any]] = []
+    for rep in raw.get("photo_reports") or []:
+        if not isinstance(rep, dict) or not rep.get("title"):
+            continue
+        code = str(rep.get("shortcode") or "").strip()
+        ig_url = str(rep.get("ig_url") or (f"https://www.instagram.com/{PROFILE_USERNAME}/p/{code}/" if code else f"https://www.instagram.com/{PROFILE_USERNAME}/")).strip()
+        if not code:
+            m_code = re.search(r"/p/([^/]+)/?", ig_url)
+            code = m_code.group(1) if m_code else re.sub(r"[^a-zA-Z0-9_-]", "", str(rep.get("date") or rep["title"]))[:24]
+
+        raw_podium = rep.get("podium") or []
+        podium: List[Dict[str, str]] = []
+        for idx, p in enumerate(raw_podium[:3], start=1):
+            if isinstance(p, dict) and p.get("team"):
+                podium.append({"label": str(p.get("label") or f"{idx} место:"), "team": str(p["team"]).strip()})
+            elif isinstance(p, str) and p.strip():
+                podium.append({"label": f"{idx} место:", "team": p.strip()})
+
+        cover = str(rep.get("image") or rep.get("image_path") or "assets/images/gal-team-dnk-halloween-4x3.jpg").strip()
+        hall_image = str(rep.get("hall_image") or cover).strip()
+        raw_podium_imgs = [str(x).strip() for x in (rep.get("podium_images") or []) if str(x).strip()]
+        podium_images = [
+            raw_podium_imgs[i] if i < len(raw_podium_imgs) else (raw_podium_imgs[-1] if raw_podium_imgs else cover)
+            for i in range(3)
+        ]
+
+        date_iso = str(rep.get("date_utc") or rep.get("date") or "").strip()
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", date_iso):
+            date_iso = f"{date_iso}T21:00:00+00:00"
+
+        photo_reports.append({
+            "shortcode": code,
+            "source": "schedule_json",
+            "date_utc": date_iso or "2026-01-01T00:00:00+00:00",
+            "badge": str(rep.get("badge") or "").strip(),
+            "title": str(rep["title"]).strip(),
+            "podium": podium,
+            "image_path": cover,
+            "hall_image": hall_image,
+            "podium_images": podium_images,
+            "editorial_label": str(rep.get("editorial_label") or "").strip(),
+            "editorial_title": str(rep.get("editorial_title") or "").strip(),
+            "editorial_alt": str(rep.get("editorial_alt") or "").strip(),
+            "editorial_hall_url": str(rep.get("editorial_hall_url") or "").strip(),
+            "editorial_hall_label": str(rep.get("editorial_hall_label") or "").strip(),
+            "editorial_hall_title": str(rep.get("editorial_hall_title") or "").strip(),
+            "podium_subtitles": list(rep.get("podium_subtitles") or []),
+            "ig_url": ig_url,
+            "pin_editorial": bool(rep.get("pin_editorial")),
+        })
+
+    meta["photo_reports"] = photo_reports
     return games, meta
 
 
@@ -1467,6 +1576,57 @@ def generate_select_games_html(announcements: List[Dict[str, Any]], default_seas
     return "\n".join(options)
 
 
+def _short_game_label(title: str) -> str:
+    """Strips leading 'Итоги ...:' prefix and trailing emojis to produce a concise game name."""
+    cleaned = re.sub(r"^итоги(?:\s+\d+\s+игры)?\s*[:—–-]\s*", "", title or "", flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"[\U00010000-\U0010ffff⚡✨🎬🎃🐺🎄🔥]+", "", cleaned).strip()
+    return cleaned or "Киноквиза ACTION"
+
+
+def generate_editorial_html(results: List[Dict[str, Any]]) -> str:
+    """Generates the 2-frame Editorial Duo showcase from the latest photo report."""
+    if not results:
+        return ""
+
+    latest = results[0]
+    ig_url = html.escape(latest.get("ig_url") or f"https://www.instagram.com/{PROFILE_USERNAME}/")
+    hall_url = html.escape(latest.get("editorial_hall_url") or f"https://www.instagram.com/{PROFILE_USERNAME}/")
+
+    podium = latest.get("podium") or []
+    winner_team = podium[0]["team"] if podium else ""
+    podium_imgs = latest.get("podium_images") or []
+    winner_img = html.escape(podium_imgs[0] if podium_imgs else latest.get("image_path", "assets/images/gal-team-dnk-halloween-4x3.jpg"))
+    hall_img = html.escape(latest.get("hall_image") or latest.get("image_path", "assets/images/result-20261107-DfdGpDnHE5G-0.jpg"))
+
+    badge = latest.get("badge", "")
+    badge_suffix = badge.split("·", 1)[1].strip() if "·" in badge else (badge or "ACTION Киноквиз")
+    # Convert "Сезон 02 Эпизод 04" -> "Сезон 02 · Эпизод 04" when not explicitly overridden
+    default_label = re.sub(r"(Сезон\s+\d+)\s+(Эпизод\s+\d+)", r"\1 · \2", badge_suffix)
+    ed_label = html.escape(latest.get("editorial_label") or default_label)
+
+    short_game = _short_game_label(latest.get("title", ""))
+    ed_title = html.escape(latest.get("editorial_title") or (f"Первое место — {winner_team}" if winner_team else latest.get("title", "Победители игры")))
+    ed_alt = html.escape(latest.get("editorial_alt") or (f"Команда {winner_team} — победители {short_game}" if winner_team else latest.get("title", "Победители ACTION Киноквиз")))
+
+    hall_label = html.escape(latest.get("editorial_hall_label") or "Бар «То Место» · Караганда")
+    hall_title = html.escape(latest.get("editorial_hall_title") or "Живая атмосфера зала")
+
+    return f"""        <a class="editorial-frame" href="{ig_url}" target="_blank" rel="noopener">
+          <img src="{winner_img}" alt="{ed_alt}" width="960" height="720" loading="lazy">
+          <div class="editorial-caption">
+            <span>{ed_label}</span>
+            <strong>{ed_title}</strong>
+          </div>
+        </a>
+        <a class="editorial-frame" href="{hall_url}" target="_blank" rel="noopener">
+          <img src="{hall_img}" alt="Игровой зал ACTION Киноквиз" width="960" height="720" loading="lazy">
+          <div class="editorial-caption">
+            <span>{hall_label}</span>
+            <strong>{hall_title}</strong>
+          </div>
+        </a>"""
+
+
 def generate_results_html(results: List[Dict[str, Any]]) -> str:
     """Generates <article class="result-card"> elements in Cinema Festival Awards Night style."""
     if not results:
@@ -1502,6 +1662,122 @@ def generate_results_html(results: List[Dict[str, Any]]) -> str:
         cards.append(card)
 
     return "\n\n".join(cards)
+
+
+def generate_gallery_html(results: List[Dict[str, Any]]) -> str:
+    """Generates the 3 podium cards ('Призёры последней игры') from the latest photo report."""
+    if not results:
+        return ""
+
+    latest = results[0]
+    podium = latest.get("podium") or []
+    if not podium:
+        return ""
+
+    ig_url = html.escape(latest.get("ig_url") or f"https://www.instagram.com/{PROFILE_USERNAME}/")
+    podium_imgs = latest.get("podium_images") or []
+    fallback_img = latest.get("image_path", "assets/images/gal-team-dnk-halloween-4x3.jpg")
+    short_game = _short_game_label(latest.get("title", ""))
+    custom_subtitles = latest.get("podium_subtitles") or []
+    default_subtitles = [
+        f"Победители {short_game}",
+        "Серебряные призёры",
+        "Бронзовые призёры",
+    ]
+
+    cards = []
+    for idx, entry in enumerate(podium[:3]):
+        place_num = idx + 1
+        team = html.escape(entry.get("team", ""))
+        bg_img = html.escape(podium_imgs[idx] if idx < len(podium_imgs) and podium_imgs[idx] else fallback_img)
+        sub = html.escape(
+            custom_subtitles[idx] if idx < len(custom_subtitles) and custom_subtitles[idx] else default_subtitles[idx]
+        )
+        cards.append(
+            f"""        <a class="gal-card" href="{ig_url}" target="_blank" rel="noopener">
+          <div class="gal-bg" style="background-image:url('{bg_img}')"></div>
+          <h3>{place_num} место: {team}</h3>
+          <span>{sub} ↗</span>
+        </a>"""
+        )
+
+    return "\n\n".join(cards)
+
+
+def parse_existing_html_results(html_content: str) -> List[Dict[str, Any]]:
+    """Extracts existing result cards from index.html so partial Instagram fetches still render 3 cards."""
+    m_block = re.search(r"<!-- AUTOSYNC:RESULTS_START -->([\s\S]*?)<!-- AUTOSYNC:RESULTS_END -->", html_content)
+    if not m_block:
+        return []
+
+    items: List[Dict[str, Any]] = []
+    for idx, m_art in enumerate(re.finditer(r'<article\s+class="result-card"[^>]*>([\s\S]*?)</article>', m_block.group(1))):
+        body = m_art.group(1)
+        m_badge = re.search(r'<span class="result-badge">([^<]+)</span>', body)
+        m_img = re.search(r'<img\s+src="([^"]+)"', body)
+        m_h3 = re.search(r"<h3>([^<]+)</h3>", body)
+        m_href = re.search(r'href="([^"]+)"', body)
+        if not m_h3:
+            continue
+
+        ig_url = html.unescape(m_href.group(1).strip()) if m_href else f"https://www.instagram.com/{PROFILE_USERNAME}/"
+        m_code = re.search(r"/p/([^/]+)/?", ig_url)
+        code = m_code.group(1) if m_code else f"html-result-{idx}"
+
+        podium: List[Dict[str, str]] = []
+        for mp in re.finditer(r"<div><span>([^<]+)</span>\s*<b>([^<]+)</b></div>", body):
+            podium.append({
+                "label": html.unescape(mp.group(1).strip()),
+                "team": html.unescape(mp.group(2).strip()),
+            })
+
+        img_src = html.unescape(m_img.group(1).strip()) if m_img else "assets/images/gal-team-dnk-halloween-4x3.jpg"
+        # Preserve relative ordering using synthetic descending fallback dates if no explicit date is known
+        synth_date = f"2026-01-01T00:00:{59 - min(idx, 59):02d}+00:00"
+        m_ymd = re.search(r"result-(\d{4})(\d{2})(\d{2})-", img_src)
+        if m_ymd:
+            synth_date = f"{m_ymd.group(1)}-{m_ymd.group(2)}-{m_ymd.group(3)}T20:00:{59 - min(idx, 59):02d}+00:00"
+
+        items.append({
+            "shortcode": code,
+            "source": "existing_html",
+            "date_utc": synth_date,
+            "badge": html.unescape(m_badge.group(1).strip()) if m_badge else "",
+            "title": html.unescape(m_h3.group(1).strip()),
+            "podium": podium,
+            "image_path": img_src,
+            "hall_image": img_src,
+            "podium_images": [img_src, img_src, img_src],
+            "ig_url": ig_url,
+        })
+    return items
+
+
+def merge_photo_reports(
+    ig_results: List[Dict[str, Any]],
+    local_reports: List[Dict[str, Any]],
+    existing_html_results: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Merges photo reports from Instagram, schedule.json, and existing HTML.
+    - Same shortcode: schedule_json overrides instagram overrides existing_html.
+    - Distinct posts: ordered newest-first by date_utc (pinned reports first if pin_editorial=True).
+    """
+    prio_map = {"existing_html": 1, "instagram": 2, "schedule_json": 3}
+    by_key: Dict[str, Dict[str, Any]] = {}
+
+    for group in (existing_html_results, ig_results, local_reports):
+        for r in group:
+            key = (r.get("shortcode") or r.get("ig_url") or r.get("title") or "").strip().lower()
+            if not key:
+                continue
+            existing = by_key.get(key)
+            if existing is None or prio_map.get(r.get("source", ""), 0) >= prio_map.get(existing.get("source", ""), 0):
+                by_key[key] = r
+
+    merged = list(by_key.values())
+    merged.sort(key=lambda x: (1 if x.get("pin_editorial") else 0, str(x.get("date_utc", ""))), reverse=True)
+    return merged
 
 
 def generate_standings_html(standings: List[Dict[str, Any]]) -> str:
@@ -1893,13 +2169,37 @@ def run_sync(
         generate_select_games_html(active_announcements, default_season=default_season),
     )
 
-    if results_list:
+    local_reports = schedule_meta.get("photo_reports") or []
+    merged_results: List[Dict[str, Any]] = []
+    if results_list or local_reports:
+        existing_html_results = parse_existing_html_results(original_html)
+        merged_results = merge_photo_reports(results_list, local_reports, existing_html_results)
+
+    if merged_results:
         html_content, _ = update_delimited_block(
             html_content,
             "<!-- AUTOSYNC:RESULTS_START -->",
             "<!-- AUTOSYNC:RESULTS_END -->",
-            generate_results_html(results_list),
+            generate_results_html(merged_results),
         )
+        if "<!-- AUTOSYNC:EDITORIAL_START -->" in html_content:
+            editorial_html = generate_editorial_html(merged_results)
+            if editorial_html:
+                html_content, _ = update_delimited_block(
+                    html_content,
+                    "<!-- AUTOSYNC:EDITORIAL_START -->",
+                    "<!-- AUTOSYNC:EDITORIAL_END -->",
+                    editorial_html,
+                )
+        if "<!-- AUTOSYNC:GALLERY_START -->" in html_content:
+            gallery_html = generate_gallery_html(merged_results)
+            if gallery_html:
+                html_content, _ = update_delimited_block(
+                    html_content,
+                    "<!-- AUTOSYNC:GALLERY_START -->",
+                    "<!-- AUTOSYNC:GALLERY_END -->",
+                    gallery_html,
+                )
 
     if standings_list:
         html_content, _ = update_delimited_block(
@@ -1946,7 +2246,7 @@ def run_sync(
         "active_games": active_games_payload,
         "fetch_meta": fetch_meta,
         "alert_sent": alert_sent,
-        "results_count": len(results_list),
+        "results_count": len(merged_results) if merged_results else len(results_list),
         "standings_count": len(standings_list),
     }
 
