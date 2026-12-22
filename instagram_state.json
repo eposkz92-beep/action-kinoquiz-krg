@@ -1,7 +1,7 @@
 {
   "version": 3,
   "profile": "action_kinoquiz_krg",
-  "last_sync_utc": "2026-12-21T18:37:43.273780+00:00",
+  "last_sync_utc": "2026-12-22T22:50:57.222017+00:00",
   "processed_posts": {
     "DggXTj9q_4R": {
       "type": "ANNOUNCEMENT",
@@ -103,32 +103,19 @@
   "active_games": [
     {
       "id": "game-1",
-      "title": "Сезон 02 · Эпизод 07",
-      "dateKey": "2026-12-22",
-      "dateStr": "22 декабря",
-      "timeStr": "19:30",
-      "dayName": "ВТ",
-      "price": "3 000 ₸",
-      "status": "Ближайшая игра",
-      "desc": "Предфинальный эпизод второго сезона: решающие баллы в лигах «Джедаи» и «Падаваны» перед борьбой за статуэтки «Оскар».",
-      "imagePath": "assets/images/art-dec22-s02e07.jpg",
-      "rawOptionValue": "Сезон 02 · Эпизод 07 (22.12 в 19:30)"
-    },
-    {
-      "id": "game-2",
       "title": "Новогодний Киноквиз",
       "dateKey": "2026-12-29",
       "dateStr": "29 декабря",
       "timeStr": "19:30",
       "dayName": "ВТ",
       "price": "3 000 ₸",
-      "status": "Открыта запись",
+      "status": "Ближайшая игра",
       "desc": "Любимые зимние фильмы, новогодняя классика, праздничная атмосфера и подарки в последний вторник уходящего года.",
       "imagePath": "assets/images/art-dec29-newyear.jpg",
       "rawOptionValue": "Новогодний Киноквиз (29.12 в 19:30)"
     }
   ],
-  "instagram_fetch_failures": 1,
+  "instagram_fetch_failures": 2,
   "last_ig_error": "web_profile_info(session): HTTP 429; web_profile_info(anon): HTTP 429; instaloader(session): Redirected to login page. Use --login or --load-cookies.; instaloader(anon): Redirected to login page. Use --login or --load-cookies.",
-  "last_ig_alert_utc": "2026-12-21T18:37:43.273780+00:00"
+  "last_ig_alert_utc": "2026-12-22T22:50:57.222017+00:00"
 }
