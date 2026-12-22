@@ -304,9 +304,91 @@ def _extract_slide_urls(node: Dict[str, Any], max_slides: int = 6) -> List[str]:
         best_url = candidates[0].get("url") if candidates and isinstance(candidates[0], dict) else None
         _add(best_url or media.get("display_uri") or media.get("display_url"))
 
-    # 3. Single post / cover fallback
+    # 3. Single post / cover fallback (including feed API image_versions2)
+    single_candidates = (node.get("image_versions2") or {}).get("candidates") or []
+    if single_candidates and isinstance(single_candidates[0], dict):
+        _add(single_candidates[0].get("url"))
     _add(node.get("display_url") or node.get("display_uri"))
     return urls[:max_slides]
+
+
+def _build_ig_cookies(session_id: Optional[str]) -> Optional[Dict[str, str]]:
+    """Builds Instagram session cookies including ds_user_id extracted from sessionid."""
+    if not session_id:
+        return None
+    cookies = {"sessionid": session_id}
+    prefix = session_id.split("%3A", 1)[0].split(":", 1)[0].strip()
+    if prefix.isdigit():
+        cookies["ds_user_id"] = prefix
+    return cookies
+
+
+def _ig_web_headers() -> Dict[str, str]:
+    return {
+        "User-Agent": USER_AGENT_FALLBACK,
+        "Accept": "*/*",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
+        "X-IG-App-ID": IG_WEB_APP_ID,
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": f"https://www.instagram.com/{PROFILE_USERNAME}/",
+        "Origin": "https://www.instagram.com",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
+    }
+
+
+def _parse_feed_items_payload(payload: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
+    """Extracts normalized timeline posts from www.instagram.com/api/v1/feed/user/{username}/username/ JSON."""
+    items = (payload or {}).get("items") or []
+    posts: List[Dict[str, Any]] = []
+    for idx, item in enumerate(items[:limit]):
+        if not isinstance(item, dict):
+            continue
+        code = item.get("code") or item.get("shortcode")
+        if not code:
+            continue
+        cap_obj = item.get("caption")
+        caption_text = cap_obj.get("text", "") if isinstance(cap_obj, dict) else (cap_obj if isinstance(cap_obj, str) else "")
+        acc_caption = item.get("accessibility_caption") or ""
+        taken_ts = item.get("taken_at") or item.get("taken_at_timestamp")
+        if taken_ts:
+            post_dt = datetime.fromtimestamp(int(taken_ts), tz=timezone.utc)
+        else:
+            post_dt = parse_accessibility_date(acc_caption)
+
+        slide_urls = _extract_slide_urls(item)
+        posts.append({
+            "index": idx,
+            "code": code,
+            "typename": "GraphSidecar" if item.get("carousel_media") else "GraphImage",
+            "caption": caption_text,
+            "accessibility_caption": acc_caption,
+            "display_uri": slide_urls[0] if slide_urls else "",
+            "slide_urls": slide_urls,
+            "date_utc": post_dt,
+        })
+    return posts
+
+
+def _fetch_via_web_feed(limit: int, session_id: Optional[str] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Fetches recent posts via Instagram's authenticated web feed endpoint on www.instagram.com."""
+    url = f"https://www.instagram.com/api/v1/feed/user/{PROFILE_USERNAME}/username/?count={limit}"
+    cookies = _build_ig_cookies(session_id)
+    status, payload, err = _http_get_json(url, headers=_ig_web_headers(), cookies=cookies, timeout=15)
+
+    if status == 200 and isinstance(payload, dict):
+        posts = _parse_feed_items_payload(payload, limit=limit)
+        if posts:
+            return posts, {"ok": True, "session_expired": False, "error": None}
+        msg = payload.get("message") or "Empty items in web_feed"
+        return [], {"ok": False, "session_expired": "login" in str(msg).lower(), "error": str(msg)}
+
+    err_lower = (err or "").lower()
+    session_expired = bool(
+        session_id and (status in (301, 302, 401, 403) or "login" in err_lower or "checkpoint" in err_lower)
+    )
+    return [], {"ok": False, "session_expired": session_expired, "error": err or f"HTTP {status}"}
 
 
 def _parse_web_profile_info_payload(payload: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
@@ -350,19 +432,15 @@ def _parse_web_profile_info_payload(payload: Dict[str, Any], limit: int) -> List
     return posts
 
 
-def _fetch_via_web_profile_info(limit: int, session_id: Optional[str] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Fetches recent posts via Instagram's public web_profile_info endpoint."""
-    url = f"https://i.instagram.com/api/v1/users/web_profile_info/?username={PROFILE_USERNAME}"
-    headers = {
-        "User-Agent": USER_AGENT_FALLBACK,
-        "Accept": "*/*",
-        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
-        "X-IG-App-ID": IG_WEB_APP_ID,
-        "X-Requested-With": "XMLHttpRequest",
-        "Referer": f"https://www.instagram.com/{PROFILE_USERNAME}/",
-    }
-    cookies = {"sessionid": session_id} if session_id else None
-    status, payload, err = _http_get_json(url, headers=headers, cookies=cookies, timeout=15)
+def _fetch_via_web_profile_info(
+    limit: int,
+    session_id: Optional[str] = None,
+    host: str = "www.instagram.com",
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Fetches recent posts via Instagram's web_profile_info endpoint."""
+    url = f"https://{host}/api/v1/users/web_profile_info/?username={PROFILE_USERNAME}"
+    cookies = _build_ig_cookies(session_id)
+    status, payload, err = _http_get_json(url, headers=_ig_web_headers(), cookies=cookies, timeout=15)
 
     if status == 200 and isinstance(payload, dict):
         posts = _parse_web_profile_info_payload(payload, limit=limit)
@@ -378,7 +456,7 @@ def _fetch_via_web_profile_info(limit: int, session_id: Optional[str] = None) ->
 
 
 def create_instaloader_context(use_session: bool = True):
-    """Initializes Instaloader with defensive settings and optional sessionid."""
+    """Initializes Instaloader with defensive settings and optional sessionid + ds_user_id."""
     if instaloader is None:
         return None
     L = instaloader.Instaloader(
@@ -396,7 +474,8 @@ def create_instaloader_context(use_session: bool = True):
     session_id = os.environ.get("INSTAGRAM_SESSIONID") if use_session else None
     if session_id:
         logger.info("Using INSTAGRAM_SESSIONID from environment")
-        L.context._session.cookies.set("sessionid", session_id, domain=".instagram.com")
+        for ck, cv in (_build_ig_cookies(session_id) or {}).items():
+            L.context._session.cookies.set(ck, cv, domain=".instagram.com")
     return L
 
 
@@ -460,10 +539,11 @@ def fetch_timeline_posts(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Multi-strategy Instagram timeline fetch:
-    1. web_profile_info API with sessionid (if present)
-    2. web_profile_info API anonymous (fallback if expired sessionid triggered login redirect)
-    3. Instaloader get_page_data with sessionid (if present)
-    4. Instaloader get_page_data anonymous
+    1. www.instagram.com/api/v1/feed/user/{username}/username/ with sessionid + ds_user_id
+    2. www.instagram.com/api/v1/users/web_profile_info/ with sessionid + ds_user_id
+    3. www.instagram.com/api/v1/users/web_profile_info/ anonymous (fallback if expired sessionid triggered redirect)
+    4. Instaloader get_page_data with sessionid + ds_user_id
+    5. Instaloader get_page_data anonymous
     """
     if session_id is None:
         session_id = os.environ.get("INSTAGRAM_SESSIONID") or ""
@@ -472,11 +552,23 @@ def fetch_timeline_posts(
     errors: List[str] = []
     saw_session_expired = False
 
-    # Strategy 1: web_profile_info (authenticated if session_id provided)
+    # Strategy 1: www.instagram.com authenticated web feed API
     if session_id:
-        posts, meta = _fetch_via_web_profile_info(limit=limit, session_id=session_id)
+        posts, meta = _fetch_via_web_feed(limit=limit, session_id=session_id)
         if posts:
-            logger.info("Retrieved %d posts via web_profile_info (session) for @%s", len(posts), PROFILE_USERNAME)
+            logger.info("Retrieved %d posts via www web_feed (session) for @%s", len(posts), PROFILE_USERNAME)
+            return posts, {"ok": True, "method": "web_feed_session", "session_expired": False, "error": None}
+        if meta.get("session_expired"):
+            saw_session_expired = True
+            logger.warning("INSTAGRAM_SESSIONID rejected on web_feed: %s", meta.get("error"))
+        if meta.get("error"):
+            errors.append(f"web_feed(session): {meta['error']}")
+
+    # Strategy 2: www.instagram.com web_profile_info (authenticated)
+    if session_id:
+        posts, meta = _fetch_via_web_profile_info(limit=limit, session_id=session_id, host="www.instagram.com")
+        if posts:
+            logger.info("Retrieved %d posts via www web_profile_info (session) for @%s", len(posts), PROFILE_USERNAME)
             return posts, {"ok": True, "method": "web_profile_info_session", "session_expired": False, "error": None}
         if meta.get("session_expired"):
             saw_session_expired = True
@@ -484,8 +576,8 @@ def fetch_timeline_posts(
         if meta.get("error"):
             errors.append(f"web_profile_info(session): {meta['error']}")
 
-    # Strategy 2: web_profile_info (anonymous)
-    posts, meta = _fetch_via_web_profile_info(limit=limit, session_id=None)
+    # Strategy 3: www.instagram.com web_profile_info (anonymous)
+    posts, meta = _fetch_via_web_profile_info(limit=limit, session_id=None, host="www.instagram.com")
     if posts:
         logger.info("Retrieved %d posts via web_profile_info (anonymous) for @%s", len(posts), PROFILE_USERNAME)
         return posts, {
@@ -497,7 +589,7 @@ def fetch_timeline_posts(
     if meta.get("error"):
         errors.append(f"web_profile_info(anon): {meta['error']}")
 
-    # Strategy 3: Instaloader (using provided L or session context)
+    # Strategy 4: Instaloader (using provided L or session context)
     if L is not None or (instaloader is not None and session_id):
         ctx = L if L is not None else create_instaloader_context(use_session=True)
         posts, meta = _fetch_via_instaloader(ctx, limit=limit)
@@ -509,7 +601,7 @@ def fetch_timeline_posts(
         if meta.get("error"):
             errors.append(f"instaloader(session): {meta['error']}")
 
-    # Strategy 4: Instaloader anonymous (when session failed or no L provided)
+    # Strategy 5: Instaloader anonymous
     if instaloader is not None:
         anon_ctx = create_instaloader_context(use_session=False)
         posts, meta = _fetch_via_instaloader(anon_ctx, limit=limit)
