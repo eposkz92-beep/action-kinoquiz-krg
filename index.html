@@ -140,18 +140,18 @@ section[id],footer[id]{scroll-margin-top:88px}
 .btn.full{width:100%}
 
 /* Header */
-header{position:sticky;top:0;z-index:40;background:rgba(22,7,11,0.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:0 20px}
-.nav{height:76px;display:flex;align-items:center;justify-content:space-between;gap:24px}
-.brand{display:flex;align-items:center;gap:12px;flex-shrink:0}
-.brand-img{width:44px;height:44px;border-radius:50%;object-fit:cover;border:1px solid var(--line-strong);display:block}
-.brand-title{font-family:'Oswald',sans-serif;font-size:22px;font-weight:700;letter-spacing:0.06em;line-height:1;text-transform:uppercase}
-.brand-sub{display:block;color:var(--muted);font-size:12px;font-weight:500;letter-spacing:0.02em;margin-top:3px}
-.links{display:flex;align-items:center;gap:22px;font-size:14px;font-weight:600;color:var(--muted)}
+header{position:sticky;top:0;z-index:40;background:rgba(22,7,11,0.88);backdrop-filter:blur(10px);border-bottom:1px solid rgba(244,239,230,0.08);padding:0 20px}
+.nav{height:64px;display:flex;align-items:center;justify-content:space-between;gap:24px}
+.brand{display:flex;align-items:center;gap:10px;flex-shrink:0}
+.brand-img{width:36px;height:36px;border-radius:50%;object-fit:cover;display:block}
+.brand-title{font-family:'Oswald',sans-serif;font-size:20px;font-weight:700;letter-spacing:0.06em;line-height:1;text-transform:uppercase}
+.brand-sub{display:block;color:var(--muted);font-size:11px;font-weight:500;letter-spacing:0.02em;margin-top:2px}
+.links{display:flex;align-items:center;gap:26px;font-size:14px;font-weight:500;color:var(--muted)}
 .links a{transition:color .18s ease;white-space:nowrap}
 .links a:hover{color:var(--ink)}
 .links .mob-cta{display:none}
-.nav-cta{padding:10px 18px;font-size:13px;white-space:nowrap}
-.menu-btn{display:none;background:none;border:1px solid var(--line);color:var(--ink);width:42px;height:42px;align-items:center;justify-content:center;border-radius:var(--radius)}
+.nav-cta{padding:9px 16px;font-size:13px;white-space:nowrap}
+.menu-btn{display:none;background:none;border:0;color:var(--ink);width:40px;height:40px;align-items:center;justify-content:center;border-radius:var(--radius)}
 
 /* Hero */
 .hero{position:relative;min-height:min(740px,calc(100vh - 76px));display:flex;align-items:flex-end;overflow:hidden;background:var(--night)}
@@ -339,16 +339,15 @@ section{padding:80px 20px;position:relative}
 .venue-actions{display:flex;gap:12px;flex-wrap:wrap}
 
 /* Footer */
-footer{padding:56px 20px 28px;background:#100407;border-top:1px solid var(--line)}
-.foot-grid{display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:40px}
-.foot-grid h3{font-family:'Oswald',sans-serif;font-size:17px;color:var(--gold);letter-spacing:0.04em;text-transform:uppercase;margin:0 0 12px}
-.foot-grid p,.foot-grid a{font-size:14px;color:var(--muted);line-height:1.75}
-.foot-grid a:hover{color:var(--ink)}
-.foot-phone{font-family:'Oswald',sans-serif;font-size:28px;font-weight:700;color:var(--ink);display:inline-block;line-height:1.2}
-.social-links{display:flex;gap:12px;flex-wrap:wrap;margin-top:10px}
-.social-links a{display:inline-flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:10px 14px;color:var(--ink);font-weight:600;font-size:13px}
-.social-links a:hover{border-color:var(--gold);color:var(--gold)}
-.copy{border-top:1px solid var(--line);margin-top:40px;padding-top:18px;color:var(--muted);font-size:13px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+footer{padding:32px 20px 24px;background:#100407;border-top:1px solid rgba(244,239,230,0.08)}
+.foot-row{display:flex;align-items:center;justify-content:space-between;gap:24px;flex-wrap:wrap}
+.foot-meta{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.foot-addr{font-size:13px;color:var(--muted)}
+.foot-links{display:flex;align-items:center;gap:20px;flex-wrap:wrap;font-size:14px}
+.foot-links a{color:var(--muted);transition:color .18s ease;white-space:nowrap}
+.foot-links a:hover{color:var(--ink)}
+.foot-links a.foot-tel{color:var(--ink);font-weight:700}
+.copy{border-top:1px solid rgba(244,239,230,0.06);margin-top:22px;padding-top:16px;color:var(--muted);font-size:12px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
 
 /* Modal */
 .modal{position:fixed;inset:0;background:rgba(16,4,7,0.88);backdrop-filter:blur(6px);z-index:60;display:none;align-items:center;justify-content:center;padding:18px}
@@ -405,8 +404,8 @@ footer{padding:56px 20px 28px;background:#100407;border-top:1px solid var(--line
 @media(max-width:780px){
   header,footer{padding-left:14px;padding-right:14px}
   .venue-sec{padding:0 14px 64px}
-  .nav{height:72px}
-  .links{top:72px}
+  .nav{height:60px}
+  .links{top:60px}
   section{padding:64px 14px}
   .games{grid-template-columns:minmax(0,1fr)}
   .leagues{grid-template-columns:1fr}
@@ -415,7 +414,8 @@ footer{padding:56px 20px 28px;background:#100407;border-top:1px solid var(--line
   .podium-place.first,.podium-place.second,.podium-place.third{min-height:auto}
   .podium-place.first{order:-1}
   .gallery{grid-template-columns:1fr}
-  .foot-grid{grid-template-columns:1fr;gap:28px}
+  .foot-row{flex-direction:column;align-items:flex-start;gap:16px}
+  .foot-links{gap:16px}
   .venue-banner{padding:24px}
   .table-box{padding:16px}
   .rank-table th,.rank-table td{padding:10px 6px;font-size:13px}
@@ -438,30 +438,22 @@ footer{padding:56px 20px 28px;background:#100407;border-top:1px solid var(--line
 <header>
   <div class="wrap nav">
     <a href="#top" class="brand" aria-label="ACTION Киноквиз — на главную">
-      <img src="assets/images/logo.png?v=3" alt="ACTION Киноквиз" class="brand-img" width="50" height="50">
-      <div>
-        <div class="brand-title">ACTION</div>
-        <span class="brand-sub">Киноквиз · Караганда</span>
-      </div>
+      <img src="assets/images/logo.png?v=3" alt="ACTION Киноквиз" class="brand-img" width="36" height="36">
+      <div class="brand-title">ACTION</div>
     </a>
 
     <nav class="links" id="navLinks" aria-label="Основная навигация">
       <a href="#schedule">Афиша</a>
       <a href="#leagues">Лиги</a>
-      <a href="#format">Раунды</a>
       <a href="#rating">Зал славы</a>
-      <a href="#photos">Фотоотчёт</a>
-      <a href="#faq">FAQ</a>
+      <a href="#photos">Фото</a>
       <a href="#contacts">Контакты</a>
       <button class="btn mob-cta" type="button" data-open>Забронировать стол</button>
     </nav>
 
-    <button class="btn nav-cta" type="button" data-open>
-      <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"/><path d="M13 5v2"/><path d="M13 17v2"/><path d="M13 11v2"/></svg>
-      Забронировать
-    </button>
+    <button class="btn nav-cta" type="button" data-open>Забронировать</button>
     <button class="menu-btn" id="menuBtn" type="button" aria-label="Открыть меню" aria-expanded="false">
-      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
     </button>
   </div>
 </header>
@@ -936,47 +928,26 @@ footer{padding:56px 20px 28px;background:#100407;border-top:1px solid var(--line
 <!-- Footer -->
 <footer id="contacts">
   <div class="wrap">
-    <div class="foot-grid">
-      <div>
-        <a class="brand" href="#top">
-          <img src="assets/images/logo.png?v=3" alt="ACTION Киноквиз" class="brand-img" width="44" height="44" loading="lazy">
-          <div>
-            <div class="brand-title">ACTION</div>
-            <span class="brand-sub">Киноквиз · Караганда</span>
-          </div>
+    <div class="foot-row">
+      <div class="foot-meta">
+        <a class="brand" href="#top" aria-label="ACTION Киноквиз — на главную">
+          <img src="assets/images/logo.png?v=3" alt="ACTION Киноквиз" class="brand-img" width="32" height="32" loading="lazy">
+          <div class="brand-title">ACTION</div>
         </a>
-        <p style="margin-top:14px">
-          Еженедельные игры про кино и сериалы в Караганде.
-        </p>
+        <span class="foot-addr">Бар «То Место» · пр. Нуркена Абдирова, 5</span>
       </div>
 
-      <div>
-        <h3>Бронирование столов</h3>
-        <a href="tel:+77011863190" class="foot-phone">+7 701 186 31 90</a>
-        <p style="margin:6px 0 10px">
-          <a href="https://wa.me/77011863190" target="_blank" rel="noopener" style="color:var(--gold);font-weight:700">Написать в WhatsApp →</a>
-        </p>
-        <p style="margin:0">
-          г. Караганда, пр. Нуркена Абдирова, д. 5 (бар «То Место»)<br>
-          <a href="https://2gis.kz/karaganda/search/%D0%A2%D0%BE%20%D0%BC%D0%B5%D1%81%D1%82%D0%BE%20%D0%9D%D1%83%D1%80%D0%BA%D0%B5%D0%BD%D0%B0%20%D0%90%D0%B1%D0%B4%D0%B8%D1%80%D0%BE%D0%B2%D0%B0%2C%205" target="_blank" rel="noopener" style="color:var(--gold);font-weight:700">Открыть в 2GIS ↗</a>
-        </p>
-      </div>
-
-      <div>
-        <h3>Мы в Instagram</h3>
-        <p style="margin:0 0 12px">Анонсы игр, сторис и фотоотчёты:</p>
-        <div class="social-links">
-          <a href="https://www.instagram.com/action_kinoquiz_krg/" target="_blank" rel="noopener">
-            <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect width="20" height="20" x="2" y="2" rx="5" ry="5"/><path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"/><line x1="17.5" x2="17.51" y1="6.5" y2="6.5"/></svg>
-            @action_kinoquiz_krg
-          </a>
-        </div>
+      <div class="foot-links">
+        <a href="tel:+77011863190" class="foot-tel">+7 701 186 31 90</a>
+        <a href="https://wa.me/77011863190" target="_blank" rel="noopener">WhatsApp</a>
+        <a href="https://www.instagram.com/action_kinoquiz_krg/" target="_blank" rel="noopener">Instagram</a>
+        <a href="https://2gis.kz/karaganda/search/%D0%A2%D0%BE%20%D0%BC%D0%B5%D1%81%D1%82%D0%BE%20%D0%9D%D1%83%D1%80%D0%BA%D0%B5%D0%BD%D0%B0%20%D0%90%D0%B1%D0%B4%D0%B8%D1%80%D0%BE%D0%B2%D0%B0%2C%205" target="_blank" rel="noopener">2GIS</a>
       </div>
     </div>
 
     <div class="copy">
-      <span>© 2026 ACTION Киноквиз Караганда</span>
-      <span>Бар «То Место» · пр. Нуркена Абдирова, 5</span>
+      <span>© 2026 ACTION Киноквиз</span>
+      <span>Караганда</span>
     </div>
   </div>
 </footer>
